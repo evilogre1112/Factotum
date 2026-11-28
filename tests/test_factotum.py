@@ -318,6 +318,38 @@ class TestFactotum(unittest.TestCase):
         self.assertIn("trong quan hệ dân sự các bên bình đẳng", out)
         self.assertIn("có hiệu lực thực hiện đối với các bên và phải được chủ thể khác tôn trọng", out)
 
+    def test_broken_two_sided_shorthand_distortion_repair(self) -> None:
+        """Khôi phục viết tắt nội bộ (vd 'ko' -> 'không') khi đứt cả 2 cạnh dựa trên độ biến dạng < 100% và xác suất 2 đầu > 0."""
+        model = Factotum().fit(
+            [
+                (
+                    "vụ án dân sự không tính vào thời hiệu khởi kiện. "
+                    "người có quyền khởi kiện không thể khởi kiện được. "
+                    "kéo dài thời gian giải quyết vụ án dân sự."
+                )
+                * 8
+            ]
+        )
+        self.assertEqual(model.restore("vu an dan su ko tinh vao"), "vụ án dân sự không tính vào")
+        self.assertEqual(model.restore("khoi kien ko the khoi kien"), "khởi kiện không thể khởi kiện")
+
+    def test_two_letter_shorthand_prefers_higher_total_log_prob_over_length_bias(self) -> None:
+        """Không tách viết tắt 2 chữ cái ('dc' -> 'được chào') chỉ vì thiên lệch chia độ dài khi 1 từ ('được') đã có tổng logP cao hơn."""
+        model = Factotum().fit(
+            [
+                (
+                    "khởi kiện được trong phạm vi thời hiệu khởi kiện. "
+                    "người khởi kiện được trong phạm vi thời hiệu quy định. "
+                    "hồ sơ được chào bán công khai trong phạm vi quy định."
+                )
+                * 8
+            ]
+        )
+        self.assertEqual(
+            model.restore("khoi kien dc trong pham vi thoi hieu"),
+            "khởi kiện được trong phạm vi thời hiệu",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

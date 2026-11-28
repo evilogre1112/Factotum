@@ -2,6 +2,22 @@
 
 Định dạng theo [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/), đánh số phiên bản theo [SemVer](https://semver.org/lang/vi/).
 
+## [1.1.3] - 2026-11-28
+
+Nâng cao độ chính xác cục bộ khi làm rõ văn bản dài gõ tắt tự nhiên (`ko`, `dc`, `ng`...).
+
+### Cải tiến chính
+
+- **Khôi phục viết tắt nội bộ theo độ biến dạng và xác suất thực tế:** Khi một từ ngắn bị đứt kết nối với cả từ đứng trước lẫn từ đứng sau (vd: `ko` → `kéo`), Factotum dò các ứng viên nối được cả 2 phía, bảo toàn thứ tự ký tự đã gõ và có độ biến dạng dưới 100% (vd: `vụ án dân sự ko tính vào` → `vụ án dân sự không tính vào`) — không dựa vào chữ cái đầu hay từ điển viết tắt cứng.
+- **Loại bỏ thiên lệch độ dài khi xếp hạng:** So sánh tổng log-probability toàn câu thay vì trung bình theo số từ, tránh việc tách 1 từ viết tắt 2 chữ cái thành 2 từ chỉ để tăng điểm giả tạo (vd: `dc trong` không còn thành `được chào trong`, `ng mất` không còn thành `người gây mất`), trong khi vẫn giữ nguyên các viết tắt 2 từ thật (`vn` → `việt nam`, `nd` → `nhân dân` / `nghị định`).
+
+### Kết quả Benchmark (20.064 câu — `report_10000_20261128_222828.txt`)
+
+- Độ chính xác giữ nguyên trên cả 3 bộ (`1.141` câu còn thiếu từ khóa / 20.064 câu).
+- **Held-out 10.000 câu:** P50 `1,85 ms`, Mean `2,67 ms`, P99 `12,74 ms`, **`374 câu/giây`**.
+- **64 ca thực tế:** P50 `6,67 ms`, Mean `10,14 ms`.
+- **Stress Test 10.000 câu:** P50 `1,55 ms`, Mean `2,52 ms`, **`397 câu/giây`**.
+
 ## [1.1.2] - 2026-11-28
 
 Chuyển đổi toàn bộ quá trình tính xác suất chuỗi Markov sang không gian log-probability ($\sum \ln P$) để triệt tiêu tràn số thực trên câu dài.

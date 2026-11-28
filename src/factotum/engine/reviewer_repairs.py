@@ -1,6 +1,7 @@
 from factotum.core.extension import (
     get_token_class,
     is_valid_vietnamese_syllable,
+    raw_token_similarity,
     remove_accents,
     token_similarity,
 )
@@ -300,11 +301,11 @@ def _review_single_edits(
     changed = False
 
     single_targets = [
-        (e.orig, e.start)
+        (e.orig, e.start, e.kind)
         for e in edits
-        if e.kind in ("unaccented", "abbrev") and e.end - e.start == 1 and 0 <= e.start < n
+        if e.kind in ("unaccented", "abbrev", "typo") and e.end - e.start == 1 and 0 <= e.start < n
     ]
-    for orig, i in single_targets:
+    for orig, i, e_kind in single_targets:
         ua_orig = remove_accents(orig)
         if orig != ua_orig:
             continue
@@ -316,6 +317,8 @@ def _review_single_edits(
         p_r = fwd_prob.get(cur, {}).get(right_w, 0.0) if right_w else 1.0
         cur_broken = (1 if (left_w and p_l == 0.0) else 0) + (1 if (right_w and p_r == 0.0) else 0)
         edge_broken = cur_broken > 0
+        if e_kind == "typo" and cur_broken < 2:
+            continue
 
         cur_kb_len, cur_kb_cross, cur_kb_hits, cur_kb_freq = (
             _span_kb_context(index, words, i, i + 1) if allow_kb_upgrade else (0, 0, 0, 0)
@@ -486,12 +489,43 @@ def _review_single_edits(
                 if best_nbr:
                     best_f = best_nbr
 
+            if not best_f and cur_broken == 2 and left_w and right_w and cur_adj_kb_freq == 0:
+                # Khôi phục viết tắt nội bộ (vd: 'ko' -> 'không', kể cả khi không nằm trong ua_map) khi đứt cả 2 cạnh:
+                # chỉ dựa trên độ biến dạng thực (< 100%, bảo toàn thứ tự ký tự) và xác suất chuyển tiếp 2 đầu > 0.
+                left_nbrs_2 = index.fwd_graph.get(left_w, {})
+                right_nbrs_2 = index.rev_graph.get(right_w, {})
+                both_nbrs = set(left_nbrs_2) & set(right_nbrs_2)
+                strong_f_2 = index.strong_kb_freq
+                best_sh_score = (0.0, 0.0)
+                best_sh_cand = ""
+                for cand in both_nbrs:
+                    if not cand or cand == cur or cand.startswith("<"):
+                        continue
+                    ua_cand = remove_accents(cand)
+                    if not index.is_subsequence_expansion(ua_orig, ua_cand):
+                        continue
+                    raw_sim = raw_token_similarity(ua_orig, ua_cand)
+                    if raw_sim <= 0.0:
+                        continue
+                    if min(left_nbrs_2.get(cand, 0), right_nbrs_2.get(cand, 0)) < strong_f_2:
+                        continue
+                    cl = fwd_prob.get(left_w, {}).get(cand, 0.0)
+                    cr = fwd_prob.get(cand, {}).get(right_w, 0.0)
+                    if cl <= 0.0 or cr <= 0.0:
+                        continue
+                    sh_score = (round(raw_sim, 4), cl * cr)
+                    if sh_score > best_sh_score:
+                        best_sh_score = sh_score
+                        best_sh_cand = cand
+                if best_sh_cand:
+                    best_f = best_sh_cand
+
             # Cấu hình hai từ lỗi liền kề (b/c1 - lỗi1 - lỗi2 hoặc lỗi2 - lỗi1 - b/c2):
             # Khi đổi dấu w1 thuộc ua_map[orig] nối được với b/c1 nhưng đứt với từ kề bên (do từ kề bên là neo giả lỗi2),
             # đồng thời dò hàng xóm đồ thị w2 cho từ kề bên trong cận biến dạng 1/max(|x|,|y|) tạo cụm 3 từ KB mạnh.
             if not best_f and is_valid_ua and cands and cur_adj_kb_freq == 0:
                 strong_f = index.strong_kb_freq
-                single_map = {pos_s: orig_s for orig_s, pos_s in single_targets}
+                single_map = {pos_s: orig_s for orig_s, pos_s, _ in single_targets}
                 if left_w and i + 1 < n and (i + 1) in single_map:
                     cur_next = words[i + 1]
                     after_next = words[i + 2] if i + 2 < n else ""

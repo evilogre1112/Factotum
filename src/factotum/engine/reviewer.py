@@ -20,10 +20,22 @@ def _count_strong_acronym_kb_hits(
     if not edits:
         return 0
     n = len(words)
+    dict_freq = index.dict_freq
+    ua_map = index.unaccented_map
     hits = 0
     for e in edits:
         if e.kind == "acronym" and 0 <= e.start < e.end <= n:
-            if index.dict_freq.get(" ".join(words[e.start : e.end]), 0) >= 5:
+            span = e.end - e.start
+            if dict_freq.get(" ".join(words[e.start : e.end]), 0) >= 5:
+                # Với viết tắt 2 chữ cái mà từ đầu đã là giải mã 1 từ hợp lệ (vd: 'dc' -> 'được' + 'chào', 'ng' -> 'người' + 'gây'),
+                # chỉ cộng điểm ưu tiên bung 2 từ khi cụm 2 từ đó nối được vào cụm KB >= 3 từ với ngữ cảnh kề bên.
+                if span == 2 and e.orig in ua_map and words[e.start] in ua_map[e.orig]:
+                    has_ctx3 = (
+                        (e.start > 0 and dict_freq.get(" ".join(words[e.start - 1 : e.end]), 0) > 0)
+                        or (e.end < n and dict_freq.get(" ".join(words[e.start : e.end + 1]), 0) > 0)
+                    )
+                    if not has_ctx3:
+                        continue
                 hits += 1
     return hits
 
@@ -82,16 +94,20 @@ def _deep_rerank_score(
         if (broken_edges > 0 and round(m.confidence, 4) <= 0.12)
         else (0.0, 0)
     )
+    tier = evidence_tier(m)
+    log_p = effective_log_prob(m)
     return (
-        evidence_tier(m),
+        tier,
         m.missing_count,
         -acr_kb_hits,
         broken_edges,
         0 if (is_acr_exp and m.context_tier > 0) else -weighted_kb,
         0 if is_acr_exp else -(kb4_plus_hits + kb3_hits),
-        -round(m.confidence, 4),
+        # Nhánh Markov thuần (tier == 5): so tổng log-probability toàn câu trước confidence
+        # để tránh thiên lệch chia độ dài (tách 1 từ thành 2 từ làm tăng giả tạo logP / n_steps).
+        0.0 if (tier == 5 and m.missing_count == 0) else -round(m.confidence, 4),
         broken_dist,
-        -effective_log_prob(m),
+        -log_p,
         -m.freq,
     )
 

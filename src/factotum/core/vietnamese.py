@@ -263,6 +263,22 @@ def is_vn_orthographic_confusion(word_a: str, word_b: str) -> bool:
 
 
 @lru_cache(maxsize=32768)
+def raw_token_similarity(word_a: str, word_b: str) -> float:
+    """Đo độ tương đồng không cắt ngưỡng [0.0 .. 1.0]: 1 - dl(a, b) / max(|a|, |b|). Bằng 0.0 khi biến dạng 100%."""
+    if not word_a or not word_b:
+        return 0.0
+    if word_a == word_b:
+        return 1.0
+    ua_a = remove_accents(collapse_repeated_chars(word_a))
+    ua_b = remove_accents(collapse_repeated_chars(word_b))
+    if ua_a == ua_b:
+        return 0.98
+    max_len = max(len(ua_a), len(ua_b), 1)
+    dl = _damerau_levenshtein(ua_a, ua_b)
+    return max(0.0, 1.0 - dl / max_len)
+
+
+@lru_cache(maxsize=32768)
 def token_similarity(word_a: str, word_b: str) -> float:
     """Đo độ tương đồng chữ cái trung lập ngôn ngữ [0.0 .. 1.0] dựa trên Damerau-Levenshtein."""
     if not word_a or not word_b:
