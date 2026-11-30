@@ -195,6 +195,50 @@
       color: var(--accent);
     }
     .badge.fb { background: #fef3c7; color: var(--warn); }
+    .badge.match { background: #dcfce7; color: var(--ok); }
+    .badge.diff { background: #fef08a; color: #854d0e; }
+    .expected-box {
+      margin-top: 12px;
+    }
+    .expected-box textarea {
+      min-height: 48px;
+      font-size: 0.95rem;
+    }
+    mark.diff-hl {
+      background: #fef08a;
+      color: #713f12;
+      padding: 1px 4px;
+      border-radius: 5px;
+      box-shadow: inset 0 -1px 0 #eab308;
+    }
+    .compare-box {
+      margin-top: 12px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: #fffbeb;
+      border: 1px solid #fde68a;
+      display: none;
+    }
+    .compare-box.exact {
+      background: #f0fdf4;
+      border-color: #bbf7d0;
+    }
+    .compare-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .compare-text {
+      font-size: 1.02rem;
+      line-height: 1.65;
+      word-break: break-word;
+    }
     footer {
       margin-top: 20px;
       font-size: 0.84rem;
@@ -225,6 +269,12 @@
     <div class="card">
       <label for="query">Câu nhập / Input (nhấn Enter để chạy)</label>
       <textarea id="query" placeholder="Ví dụ: xpvphc atgt, nd 23/24 quy định điều gì, tòa án nd tối cao..."></textarea>
+
+      <div class="expected-box">
+        <label for="expected">Đáp án mong muốn / Expected (tùy chọn — tự động bôi vàng phần khác nhau)</label>
+        <textarea id="expected" placeholder="Nhập đáp án bạn mong muốn để so sánh trực tiếp với kết quả của Factotum..."></textarea>
+      </div>
+
       <div class="controls">
         <div class="topk-box">
           <span>Số gợi ý (Top-K):</span>
@@ -241,6 +291,13 @@
     <div class="card">
       <label>Kết quả Top-1</label>
       <div id="top1" class="top1">—</div>
+      <div id="compare-box" class="compare-box">
+        <div class="compare-head">
+          <span>So sánh với đáp án mong muốn</span>
+          <span id="compare-badge" class="badge"></span>
+        </div>
+        <div id="compare-expected" class="compare-text"></div>
+      </div>
       <div id="meta" class="meta"></div>
 
       <table id="table" style="display:none;">
@@ -282,10 +339,14 @@
     const statusEl = document.getElementById("status");
     const statusText = document.getElementById("status-text");
     const queryEl = document.getElementById("query");
+    const expectedEl = document.getElementById("expected");
     const topkEl = document.getElementById("topk");
     const topkVal = document.getElementById("topk-val");
     const runBtn = document.getElementById("run-btn");
     const top1El = document.getElementById("top1");
+    const compareBoxEl = document.getElementById("compare-box");
+    const compareBadgeEl = document.getElementById("compare-badge");
+    const compareExpectedEl = document.getElementById("compare-expected");
     const metaEl = document.getElementById("meta");
     const tableEl = document.getElementById("table");
     const tbodyEl = document.getElementById("tbody");
@@ -293,6 +354,8 @@
 
     let pyodide = null;
     let ready = false;
+    let lastData = null;
+    let lastQuery = "";
 
     topkEl.addEventListener("input", () => { topkVal.textContent = topkEl.value; });
 
@@ -303,6 +366,7 @@
       btn.textContent = ex;
       btn.addEventListener("click", () => {
         queryEl.value = ex;
+        expectedEl.value = "";
         if (ready) runQuery();
       });
       examplesEl.appendChild(btn);
@@ -312,6 +376,55 @@
       return s.replace(/[&<>"']/g, (c) => ({
         "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
       }[c]));
+    }
+
+    function diffWords(actualText, expectedText) {
+      const a = actualText.trim() ? actualText.trim().split(/\s+/) : [];
+      const b = expectedText.trim() ? expectedText.trim().split(/\s+/) : [];
+      const n = a.length, m = b.length;
+      const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+
+      for (let i = n - 1; i >= 0; i--) {
+        const ai = a[i].toLowerCase();
+        for (let j = m - 1; j >= 0; j--) {
+          if (ai === b[j].toLowerCase()) {
+            dp[i][j] = dp[i + 1][j + 1] + 1;
+          } else {
+            dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+          }
+        }
+      }
+
+      const aMatched = new Uint8Array(n);
+      const bMatched = new Uint8Array(m);
+      let i = 0, j = 0, lcsLen = 0;
+      while (i < n && j < m) {
+        if (a[i].toLowerCase() === b[j].toLowerCase()) {
+          aMatched[i] = 1;
+          bMatched[j] = 1;
+          lcsLen++;
+          i++;
+          j++;
+        } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+          i++;
+        } else {
+          j++;
+        }
+      }
+
+      const renderTokens = (tokens, matched) => tokens.map((tok, idx) =>
+        matched[idx] ? escapeHtml(tok) : `<mark class="diff-hl">${escapeHtml(tok)}</mark>`
+      ).join(" ");
+
+      const diffCount = (n - lcsLen) + (m - lcsLen);
+      const similarity = (n + m) === 0 ? 100 : Math.round((2 * lcsLen / (n + m)) * 100);
+      return {
+        actualHtml: renderTokens(a, aMatched),
+        expectedHtml: renderTokens(b, bMatched),
+        exact: diffCount === 0,
+        diffCount,
+        similarity,
+      };
     }
 
     async function initEngine() {
@@ -376,23 +489,43 @@ def run_factotum(query: str, top_k: int) -> str:
       }
     }
 
-    function runQuery() {
-      const q = queryEl.value.trim();
-      if (!ready || !q) return;
-      pyodide.globals.set("_q", q);
-      pyodide.globals.set("_k", Number(topkEl.value));
-      const raw = pyodide.runPython("run_factotum(_q, _k)");
-      const data = JSON.parse(raw);
+    function renderResults() {
+      if (!lastData) return;
+      const data = lastData;
+      const expected = expectedEl.value.trim();
 
       if (!data.matches.length) {
-        top1El.textContent = q;
+        if (expected) {
+          const d = diffWords(lastQuery, expected);
+          top1El.innerHTML = d.actualHtml;
+          compareBoxEl.style.display = "block";
+          compareBoxEl.classList.toggle("exact", d.exact);
+          compareBadgeEl.className = d.exact ? "badge match" : "badge diff";
+          compareBadgeEl.textContent = d.exact ? "Khớp 100%" : `Khớp ${d.similarity}% · Khác ${d.diffCount} từ`;
+          compareExpectedEl.innerHTML = d.expectedHtml;
+        } else {
+          top1El.textContent = lastQuery;
+          compareBoxEl.style.display = "none";
+        }
         metaEl.textContent = `Không tìm thấy gợi ý phù hợp (${data.ms} ms).`;
         tableEl.style.display = "none";
         return;
       }
 
       const top = data.matches[0];
-      top1El.textContent = top.phrase;
+      if (expected) {
+        const d = diffWords(top.phrase, expected);
+        top1El.innerHTML = d.actualHtml;
+        compareBoxEl.style.display = "block";
+        compareBoxEl.classList.toggle("exact", d.exact);
+        compareBadgeEl.className = d.exact ? "badge match" : "badge diff";
+        compareBadgeEl.textContent = d.exact ? "Khớp 100%" : `Khớp ${d.similarity}% · Khác ${d.diffCount} từ`;
+        compareExpectedEl.innerHTML = d.expectedHtml;
+      } else {
+        top1El.textContent = top.phrase;
+        compareBoxEl.style.display = "none";
+      }
+
       const pct = Math.round(top.confidence * 100);
       let note = `Thời gian: <strong>${data.ms} ms</strong> (WebAssembly trên trình duyệt) · Độ tin cậy Top-1: <strong>${pct}%</strong>`;
       if (top.is_fallback) {
@@ -404,18 +537,43 @@ def run_factotum(query: str, top_k: int) -> str:
 
       tbodyEl.innerHTML = data.matches.map((m, idx) => {
         const p = Math.round(m.confidence * 100);
-        const fb = m.is_fallback ? '<span class="badge fb">giữ câu gốc</span>' : "";
+        const badges = [];
+        if (m.is_fallback) badges.push('<span class="badge fb">giữ câu gốc</span>');
+        let phraseHtml = escapeHtml(m.phrase);
+        if (expected) {
+          const d = diffWords(m.phrase, expected);
+          phraseHtml = d.actualHtml;
+          if (d.exact) badges.push('<span class="badge match">khớp đáp án</span>');
+        }
         return `<tr>
           <td>${idx + 1}</td>
-          <td>${escapeHtml(m.phrase)}</td>
+          <td>${phraseHtml}</td>
           <td><span class="badge">${p}%</span></td>
-          <td>${fb}</td>
+          <td>${badges.join(" ")}</td>
         </tr>`;
       }).join("");
       tableEl.style.display = "table";
     }
 
+    function runQuery() {
+      const q = queryEl.value.trim();
+      if (!ready || !q) return;
+      pyodide.globals.set("_q", q);
+      pyodide.globals.set("_k", Number(topkEl.value));
+      const raw = pyodide.runPython("run_factotum(_q, _k)");
+      lastQuery = q;
+      lastData = JSON.parse(raw);
+      renderResults();
+    }
+
     runBtn.addEventListener("click", runQuery);
+    expectedEl.addEventListener("input", renderResults);
+    expectedEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        runQuery();
+      }
+    });
     queryEl.addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
