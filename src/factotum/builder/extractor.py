@@ -1,15 +1,22 @@
 from collections import defaultdict
+from collections.abc import Iterable
 try:
     from concurrent.futures import ProcessPoolExecutor
 except (ImportError, ModuleNotFoundError):
     ProcessPoolExecutor = None  # Môi trường WebAssembly/Pyodide không có _multiprocessing
+import math
 import os
 from pathlib import Path
 import re
 import sys
 import time
 
-_SENTENCE_SPLIT_RE = re.compile(r"(?:\.(?!\d)|[!?;\n\r]+)")
+# Tách ranh giới mệnh đề theo dấu câu, ngoặc, nháy, gạch đứng, tab, xuống dòng;
+# giữ nguyên dấu chấm/phẩy/hai chấm nằm giữa hai chữ số (vd: 0,5 | 1.000 | 08:30).
+_CLAUSE_SPLIT_RE = re.compile(
+    r'(?:(?<!\d)[.,:]|[.,:](?!\d)|[!;?…()\[\]{}"“”«»|\n\r\t]+)'
+)
+_SENTENCE_SPLIT_RE = _CLAUSE_SPLIT_RE
 
 SRC_DIR = Path(__file__).resolve().parent.parent.parent
 if str(SRC_DIR) not in sys.path:
@@ -33,9 +40,10 @@ def filter_and_process_ngrams(
     sa: list[int],
     n: int,
 ) -> list[NgramResult]:
-    """Lọc nhiễu ký hiệu mục đơn lẻ và loại chuỗi con trùng tần suất với chuỗi tối đại cha."""
+    """Lọc nhiễu ký hiệu mục đơn lẻ và loại chuỗi con trùng tần suất với chuỗi tối đại cha (O(1) cho 1-gram/2-gram)."""
     result: list[NgramResult] = []
-    word_to_printed: dict[str, list[str]] = defaultdict(list)
+    seen_words_at_freq: set[str] = set()
+    bigram_to_printed: dict[tuple[str, str], list[str]] = defaultdict(list)
     seen_phrases: set[str] = set()
     last_freq: int = -1
 
@@ -43,7 +51,8 @@ def filter_and_process_ngrams(
         if freq <= 1:
             continue
         if freq != last_freq:
-            word_to_printed.clear()
+            seen_words_at_freq.clear()
+            bigram_to_printed.clear()
             last_freq = freq
 
         start_pos = sa[sa_idx]
@@ -56,49 +65,125 @@ def filter_and_process_ngrams(
         while tokens and is_single_consonant_bullet(tokens[-1]):
             tokens = tokens[:-1]
 
-        if not tokens:
+        t_len = len(tokens)
+        if t_len == 0:
             continue
         if any(
             is_single_consonant_bullet(tokens[idx])
             and (idx == 0 or tokens[idx - 1] != "điểm")
-            for idx in range(len(tokens))
+            for idx in range(t_len)
         ):
             continue
 
-        shortest_list: list[str] | None = None
-        for w in tokens:
-            lst = word_to_printed.get(w)
-            if not lst:
-                shortest_list = None
-                break
-            if shortest_list is None or len(lst) < len(shortest_list):
-                shortest_list = lst
-
-        reconstructed = " ".join(tokens)
+        reconstructed = tokens[0] if t_len == 1 else " ".join(tokens)
         if reconstructed in seen_phrases:
             continue
-        padded_current = f" {reconstructed} "
 
-        if shortest_list is not None:
-            curr_len = len(padded_current)
-            if any(curr_len <= len(p) and padded_current in p for p in shortest_list):
+        if t_len == 1:
+            if tokens[0] in seen_words_at_freq:
                 continue
+            padded_current = f" {reconstructed} "
+        elif t_len == 2:
+            if (tokens[0], tokens[1]) in bigram_to_printed:
+                continue
+            padded_current = f" {reconstructed} "
+        else:
+            shortest_list: list[str] | None = None
+            for i in range(t_len - 1):
+                lst = bigram_to_printed.get((tokens[i], tokens[i + 1]))
+                if not lst:
+                    shortest_list = None
+                    break
+                if shortest_list is None or len(lst) < len(shortest_list):
+                    shortest_list = lst
+            padded_current = f" {reconstructed} "
+            if shortest_list is not None:
+                curr_len = len(padded_current)
+                if any(curr_len <= len(p) and padded_current in p for p in shortest_list):
+                    continue
 
         seen_phrases.add(reconstructed)
-        for w in set(tokens):
-            word_to_printed[w].append(padded_current)
+        seen_words_at_freq.update(tokens)
+        if t_len >= 2:
+            seen_bg: set[tuple[str, str]] = set()
+            for i in range(t_len - 1):
+                bg = (tokens[i], tokens[i + 1])
+                if bg not in seen_bg:
+                    seen_bg.add(bg)
+                    bigram_to_printed[bg].append(padded_current)
         result.append(NgramResult(freq, reconstructed))
 
     return result
 
 
-def extract_phrases(raw_str: str) -> tuple[list[NgramResult], int, int]:
+def _tokenize_doc_clauses(raw_str: str) -> list[list[str]]:
+    """Tách văn bản theo dấu câu/mệnh đề và chuẩn hóa từng mệnh đề thành danh sách token."""
+    clauses: list[list[str]] = []
+    for seg in _CLAUSE_SPLIT_RE.split(raw_str):
+        if not seg or not seg.strip():
+            continue
+        tokens = split_and_clean(seg)
+        if tokens:
+            clauses.append(tokens)
+    return clauses
+
+
+def _dedup_doc_clauses(
+    docs_clauses: list[list[list[str]]],
+) -> list[list[list[str]]]:
     """
-    Trích xuất cụm lõi (Maximal Repeats) hoàn toàn trong RAM, không ghi file ra đĩa.
-    Chèn sentinel duy nhất tại ranh giới câu/dòng (., !, ?, ;, \\n) để không dính cụm xuyên câu.
-    Trả về: (danh sách NgramResult đã sắp xếp, tổng số từ N, tổng chuỗi con phân biệt).
+    Khử văn bản đa mệnh đề bị nạp trùng lặp theo bất biến độ lệch chuẩn Poisson:
+    hai tập mệnh đề S1, S2 là bản sao của cùng một văn bản khi |S1 Δ S2|^2 < |S1 ∪ S2|.
     """
-    segments = [seg for seg in _SENTENCE_SPLIT_RE.split(raw_str) if seg.strip()]
+    kept: list[list[list[str]]] = []
+    seen_sets: list[set[str]] = []
+    for clauses in docs_clauses:
+        cset = {" ".join(cl) for cl in clauses if len(cl) > 1}
+        if len(cset) <= 1:
+            kept.append(clauses)
+            continue
+        is_dup = False
+        for prev in seen_sets:
+            inter_n = len(cset & prev)
+            union_n = len(cset) + len(prev) - inter_n
+            sym_diff = union_n - inter_n
+            if sym_diff * sym_diff < union_n:
+                is_dup = True
+                break
+        if not is_dup:
+            seen_sets.append(cset)
+            kept.append(clauses)
+    return kept
+
+
+def dedup_named_documents(docs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Khử bản sao văn bản đa mệnh đề trên danh sách `(tên_file, nội_dung)` theo bất biến Poisson."""
+    kept: list[tuple[str, str]] = []
+    seen_sets: list[set[str]] = []
+    for name, raw_str in docs:
+        clauses = _tokenize_doc_clauses(raw_str)
+        cset = {" ".join(cl) for cl in clauses if len(cl) > 1}
+        if len(cset) <= 1:
+            kept.append((name, raw_str))
+            continue
+        is_dup = False
+        for prev in seen_sets:
+            inter_n = len(cset & prev)
+            union_n = len(cset) + len(prev) - inter_n
+            sym_diff = union_n - inter_n
+            if sym_diff * sym_diff < union_n:
+                is_dup = True
+                break
+        if not is_dup:
+            seen_sets.append(cset)
+            kept.append((name, raw_str))
+    return kept
+
+
+def _run_sa_extraction_on_clauses(
+    all_clauses: Iterable[list[str]],
+) -> tuple[list[NgramResult], int, int]:
+    """Chạy Suffix Array + LCP trên chuỗi mệnh đề ngăn cách bởi sentinel âm duy nhất."""
     arr: list[str] = []
     s: list[int] = []
     lookup: dict[str, int] = {}
@@ -106,8 +191,7 @@ def extract_phrases(raw_str: str) -> tuple[list[NgramResult], int, int]:
     next_sep_id = -1
     word_count = 0
 
-    for seg in segments:
-        tokens = split_and_clean(seg)
+    for tokens in all_clauses:
         if not tokens:
             continue
         for tok in tokens:
@@ -119,7 +203,7 @@ def extract_phrases(raw_str: str) -> tuple[list[NgramResult], int, int]:
             arr.append(tok)
             s.append(wid)
             word_count += 1
-        # Sentinel âm duy nhất ngăn LCP vắt ngang sang câu tiếp theo
+        # Sentinel âm duy nhất ngăn LCP vắt ngang qua dấu câu hoặc sang văn bản tiếp theo
         arr.append("")
         s.append(next_sep_id)
         next_sep_id -= 1
@@ -135,6 +219,79 @@ def extract_phrases(raw_str: str) -> tuple[list[NgramResult], int, int]:
     results = filter_and_process_ngrams(candidates, arr, sa, n_total)
     results.sort(key=lambda r: (r.text.count(" ") + 1, -r.freq))
     return results, word_count, total_unique
+
+
+def extract_phrases(raw_str: str) -> tuple[list[NgramResult], int, int]:
+    """
+    Trích xuất cụm lõi (Maximal Repeats) hoàn toàn trong RAM, không ghi file ra đĩa.
+    Chèn sentinel duy nhất tại ranh giới dấu câu/mệnh đề để không dính cụm xuyên mệnh đề.
+    Trả về: (danh sách NgramResult đã sắp xếp, tổng số từ N, tổng chuỗi con phân biệt).
+    """
+    return _run_sa_extraction_on_clauses(_tokenize_doc_clauses(raw_str))
+
+
+def _extract_clauses_worker(clauses: list[list[str]]) -> set[str]:
+    res, _, _ = _run_sa_extraction_on_clauses(clauses)
+    return {r.text for r in res}
+
+
+def extract_phrases_corpus(
+    texts: Iterable[str],
+    *,
+    dedup_docs: bool = True,
+) -> tuple[list[NgramResult], int, int]:
+    """
+    Trích xuất cụm lõi tích luỹ liên văn bản (Cross-Document Maximal Repeats):
+    - Tách ranh giới mệnh đề theo dấu câu để loại bỏ các cạnh nhiễu vắt qua dấu câu.
+    - Nối toàn bộ mệnh đề của nhiều văn bản qua sentinel âm duy nhất để tích luỹ tần suất.
+    - Với cụm chỉ xuất hiện tối đa 1 lần trong mỗi văn bản đơn lẻ, lọc nhiễu va chạm ngẫu nhiên
+      theo ngưỡng logarit tự nhiên của quy mô kho `ln(min(số_văn_bản, số_mệnh_đề_TB))`.
+    """
+    valid_texts = [t for t in texts if isinstance(t, str) and t.strip()]
+    if not valid_texts:
+        return [], 0, 0
+    if len(valid_texts) == 1:
+        return extract_phrases(valid_texts[0])
+
+    docs_clauses = [_tokenize_doc_clauses(t) for t in valid_texts]
+    if dedup_docs:
+        docs_clauses = _dedup_doc_clauses(docs_clauses)
+    docs_clauses = [doc for doc in docs_clauses if doc]
+    if not docs_clauses:
+        return [], 0, 0
+    if len(docs_clauses) == 1:
+        return _run_sa_extraction_on_clauses(docs_clauses[0])
+
+    n_docs = len(docs_clauses)
+    total_clauses = sum(len(doc) for doc in docs_clauses)
+    avg_clauses = total_clauses / n_docs
+    min_cross_freq = int(math.log(max(1.0, min(float(n_docs), avg_clauses))))
+
+    global_results, word_count, total_unique = _run_sa_extraction_on_clauses(
+        cl for doc in docs_clauses for cl in doc
+    )
+    if min_cross_freq <= 1:
+        return global_results, word_count, total_unique
+
+    workers = max(1, min(os.cpu_count() or 1, n_docs))
+    multi_clause_docs = [doc for doc in docs_clauses if len(doc) > 1]
+    local_proven: set[str] = set()
+    if ProcessPoolExecutor is not None and workers > 1 and len(multi_clause_docs) > workers:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for pset in pool.map(
+                _extract_clauses_worker,
+                multi_clause_docs,
+                chunksize=max(1, len(multi_clause_docs) // workers),
+            ):
+                local_proven.update(pset)
+    else:
+        for doc in multi_clause_docs:
+            local_proven.update(_extract_clauses_worker(doc))
+
+    filtered = [
+        r for r in global_results if r.freq > min_cross_freq or r.text in local_proven
+    ]
+    return filtered, word_count, total_unique
 
 
 def _extract_worker(raw_str: str) -> list[NgramResult]:
@@ -219,6 +376,42 @@ def process_document(
     return final_results
 
 
+def process_documents_corpus(
+    docs: list[tuple[str, str]],
+    paths: FactotumPaths = DEFAULT_PATHS,
+    corpus_label: str = "Corpus",
+) -> list[NgramResult]:
+    """Trích xuất cụm lõi tích luỹ liên văn bản trên danh sách `(doc_name, raw_str)` và xuất Log/Pure_Log."""
+    if not docs:
+        return []
+    if len(docs) == 1:
+        return process_document(docs[0][0], docs[0][1], paths=paths)
+
+    t0 = time.perf_counter()
+    final_results, n, total_unique = extract_phrases_corpus([raw for _, raw in docs])
+    if n == 0:
+        logger.warning("[%s] Không có từ hợp lệ sau khi làm sạch.", corpus_label)
+        return []
+
+    timestamp = get_current_timestamp()
+    safe_stem = f"{corpus_label}_{len(docs)}docs"
+    detailed_filename = paths.log_dir / f"KetQua_Ngram_{safe_stem}_{timestamp}.txt"
+    pure_filename = paths.pure_log_dir / f"Pure_Log_Ngram_{safe_stem}_{timestamp}.txt"
+
+    write_detailed_log(detailed_filename, final_results, n, total_unique)
+    write_pure_log(pure_filename, final_results)
+
+    logger.info(
+        "[%s] %d văn bản | N=%d từ | %d cụm lõi tích luỹ (%.3fs)",
+        corpus_label,
+        len(docs),
+        n,
+        len(final_results),
+        time.perf_counter() - t0,
+    )
+    return final_results
+
+
 def main() -> None:
     input_folder = Path(sys.argv[1]) if len(sys.argv) > 1 else (DEFAULT_PATHS.data_dir or Path("."))
     t0 = time.perf_counter()
@@ -228,8 +421,7 @@ def main() -> None:
         return
 
     logger.info("Đã đọc %d file từ %s trong %.3fs.", len(docs), input_folder, time.perf_counter() - t0)
-    for doc_name, raw_str in docs:
-        process_document(doc_name, raw_str)
+    process_documents_corpus(docs, paths=DEFAULT_PATHS)
 
 
 if __name__ == "__main__":

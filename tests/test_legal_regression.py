@@ -242,6 +242,11 @@ class TestLegalModelRegression(unittest.TestCase):
             p for p in DATA_DIR.iterdir()
             if p.is_file() and p.suffix.lower() in (".txt", ".doc", ".docx")
         )
+        if not doc_files and (DATA_DIR / "processed").is_dir():
+            doc_files = sorted(
+                p for p in (DATA_DIR / "processed").iterdir()
+                if p.is_file() and p.suffix.lower() in (".txt", ".doc", ".docx")
+            )
         rng = random.Random(42)
         shuffled = list(doc_files)
         rng.shuffle(shuffled)

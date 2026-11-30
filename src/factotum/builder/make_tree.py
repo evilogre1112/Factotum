@@ -191,6 +191,20 @@ def _write_graph_outputs(
             for id_b, w, prob in export_edges:
                 out_data.write(f"{id_to_phrase[id_a]},{id_to_phrase[id_b]},{w},{prob:.8f}\n")
 
+    word_bound_max: dict[str, int] = defaultdict(int)
+    for node_id in sorted_nodes:
+        p = id_to_phrase[node_id]
+        if " " not in p:
+            continue
+        c = dict_freq[node_id]
+        for w in p.split():
+            if c > word_bound_max[w]:
+                word_bound_max[w] = c
+
+    def _indep_freq(tid: int) -> int:
+        w = id_to_phrase[tid]
+        return max(1, dict_freq[tid] - word_bound_max.get(w, 0)) if dict_freq[tid] > 0 else 0
+
     with open(paths.unaccented_map_path, "w", encoding="utf-8") as out_ua:
         for key_str in sorted(unaccented_links.keys()):
             ua_key = remove_accents(key_str)
@@ -198,6 +212,7 @@ def _write_graph_outputs(
                 unaccented_links[key_str],
                 key=lambda tid: (
                     0 if remove_accents(id_to_phrase[tid]) == ua_key else 1,
+                    -_indep_freq(tid),
                     -dict_freq[tid],
                     id_to_phrase[tid],
                 ),

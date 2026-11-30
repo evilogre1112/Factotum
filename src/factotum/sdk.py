@@ -1,9 +1,8 @@
-from collections import defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 import time
 
-from factotum.builder.extractor import extract_phrases_batch
+from factotum.builder.extractor import extract_phrases_corpus
 from factotum.core.config import DEFAULT_PATHS, FactotumPaths, get_logger
 from factotum.core.doc_reader import read_single_file
 from factotum.engine.models import MAX_SUPERSTRING_DIFF_K, QueryMatch
@@ -34,31 +33,9 @@ def _read_folder_texts(folder: str | Path) -> list[str]:
 
 
 def _extract_aggregated_phrases(texts: Iterable[str]) -> dict[str, int]:
-    """Trích xuất song song đa nhân và gom tần suất cụm lõi (bỏ qua bản trùng >= 99% Jaccard)."""
-    valid_texts = [t for t in texts if isinstance(t, str) and t.strip()]
-    if not valid_texts:
-        return {}
-
-    aggregated: dict[str, int] = defaultdict(int)
-    seen_doc_sets: list[set[str]] = []
-
-    for results in extract_phrases_batch(valid_texts):
-        if not results:
-            continue
-        pset = {r.text for r in results}
-        is_dup = False
-        for prev_set in seen_doc_sets:
-            if abs(len(pset) - len(prev_set)) / max(len(pset), len(prev_set)) < 0.02:
-                if len(pset & prev_set) / len(pset | prev_set) >= 0.99:
-                    is_dup = True
-                    break
-        if is_dup:
-            continue
-        seen_doc_sets.append(pset)
-        for r in results:
-            aggregated[r.text] += r.freq
-
-    return aggregated
+    """Trích xuất cụm lõi tích luỹ liên văn bản (tách ranh giới mệnh đề dấu câu và khử bản sao Poisson)."""
+    results, _, _ = extract_phrases_corpus(texts)
+    return {r.text: r.freq for r in results}
 
 
 class Factotum:

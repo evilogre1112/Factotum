@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/dependencies-0-2EA043" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/local-no%20GPU%20needed-orange" alt="Offline No GPU" />
-  <img src="https://img.shields.io/badge/release-v1.1.3-blue" alt="Release v1.1.3" />
+  <img src="https://img.shields.io/badge/release-v1.2.0-blue" alt="Release v1.2.0" />
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="MIT License" />
 </p>
 
@@ -58,15 +58,15 @@ Every day, users type shorthand (`tngt`, `atgt`, `csgt`, `xpvphc`, `nd`), omit V
 
 ---
 
-## Benchmark Highlights (v1.1.3)
+## Benchmark Highlights (v1.2.0)
 
-Evaluated across **20,064 test queries** ([report_10000_20261128_222828.txt](benchmark/report_10000_20261128_222828.txt)):
+Evaluated across **20,064 test queries** ([report_10000_20261130_185828.txt](benchmark/report_10000_20261130_185828.txt)) — model load time **`0.40 s`** (122,812 phrases):
 
-| Benchmark Suite | Queries | Raw (`KW-Rec`) | Base-2g (`KW-Rec`) | **Factotum v1.1.3 (`KW-Rec` / `All-KW` / `Ctx-F1`)** | Median / Mean Latency |
+| Benchmark Suite | Queries | Raw (`KW-Rec`) | Base-2g (`KW-Rec`) | **Factotum v1.2.0 (`KW-Rec` / `All-KW` / `Ctx-F1`)** | Median / Mean Latency |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Document-level Held-out** | 10,000 | 19.5% | 87.3% | **95.8% / 91.0% / 96.2%** | `1.85 ms` / `2.67 ms` |
-| **64 Real-World Context Cases** | 64 | 23.4% | 64.3% | **98.4% / 96.9% / 99.7%** | `6.67 ms` / `10.14 ms` |
-| **In-Sample Stress Test** | 10,000 | 16.9% | 91.1% | **99.1% / 97.6% / 99.2%** | `1.55 ms` / `2.52 ms` |
+| **Document-level Held-out** | 10,000 | 19.5% | 87.0% | **95.7% / 90.5% / 96.1%** | `2.05 ms` / `3.16 ms` |
+| **64 Real-World Context Cases** | 64 | 23.4% | 70.6% | **99.2% / 98.4% / 100.0%** | `5.64 ms` / `11.46 ms` |
+| **In-Sample Stress Test** | 10,000 | 16.7% | 91.1% | **99.8% / 99.4% / 99.8%** | `1.51 ms` / `3.03 ms` |
 
 ![Factotum Version Progress](docs/images/version_progress.png)
 

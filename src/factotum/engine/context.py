@@ -64,7 +64,13 @@ def _extend_contiguous_states(
         if not cur_pids:
             break
         window = (anchor_words + extra_words[:step]) if extend_right else (extra_words[-step:] + anchor_words)
-        cur_pids, freq, diff, src = index.filter_contiguous_pids(cur_pids, window, max_diff_k)
+        cur_pids, freq, diff, src = index.filter_contiguous_pids(
+            cur_pids,
+            window,
+            max_diff_k,
+            check_left_bound=extend_right,
+            check_right_bound=not extend_right,
+        )
         if not cur_pids:
             break
         states.append((step, cur_pids, freq, diff, src))
@@ -163,6 +169,20 @@ def is_normalized_anchor(
     fwd = index.fwd_graph
     prev_has_acc = bool(prev_tok and prev_tok != remove_accents(prev_tok))
     next_has_acc = bool(next_tok and next_tok != remove_accents(next_tok))
+
+    if len(cands) > 1:
+        def _is_proven_unaccented_or_abbr(nb: str, nb_has_acc: bool) -> bool:
+            if not nb or nb_has_acc or is_class_token(nb) or any(ch.isdigit() for ch in nb):
+                return False
+            if not (len(nb) == 1 or is_valid_vietnamese_syllable(nb)):
+                return False
+            return nb not in index.real_vocab or index.unaccented_map.get(nb, [""])[0] != nb
+
+        if _is_proven_unaccented_or_abbr(prev_tok, prev_has_acc) or _is_proven_unaccented_or_abbr(
+            next_tok, next_has_acc
+        ):
+            return False
+
     prev_acc = prev_has_acc and prev_tok in index.real_vocab
     next_acc = next_has_acc and next_tok in index.real_vocab
 
@@ -323,12 +343,14 @@ def query_with_context(
     allow_missing: bool = True,
     max_diff_k: int = MAX_SUPERSTRING_DIFF_K,
     sentence_has_accent: bool = False,
+    *,
+    forced_anchors: set[int] | None = None,
 ) -> list[QueryMatch]:
     """Khôi phục các đoạn chưa chuẩn (không dấu/viết tắt) dựa trên các đoạn neo chuẩn bao quanh."""
     segments: list[tuple[bool, list[str]]] = []
     n_raw = len(raw_tokens)
     for idx, tok in enumerate(raw_tokens):
-        is_anc = is_normalized_anchor(
+        is_anc = (forced_anchors is not None and idx in forced_anchors) or is_normalized_anchor(
             index,
             tok,
             sentence_has_accent=sentence_has_accent,
@@ -354,10 +376,10 @@ def query_with_context(
 
         right_ctx = segments[seg_idx + 1][1] if (seg_idx + 1 < len(segments) and segments[seg_idx + 1][0]) else []
         seg_allow_missing = allow_missing and len(index.build_kb_horizons(seg_tokens)) <= 1
-        f_variants = expand_query_variants(index, " ".join(seg_tokens))
-        f_candidates_map: dict[str, QueryMatch] = {}
         left_anchors = {bw[-1] for bw, *_ in sentence_beam if bw}
         right_anchor = right_ctx[0] if right_ctx else ""
+        f_variants = expand_query_variants(index, " ".join(seg_tokens))
+        f_candidates_map: dict[str, QueryMatch] = {}
 
         for cols in f_variants:
             for l_anc in left_anchors:
@@ -386,6 +408,14 @@ def query_with_context(
             and seg_tokens[0] not in index.unaccented_map
             and not index.get_acronym_pids(seg_tokens[0])
         )
+        is_unmapped_vowel_oov_in_unaccented = (
+            not sentence_has_accent
+            and forced_anchors is not None
+            and len(seg_tokens) == 1
+            and seg_tokens[0] not in index.unaccented_map
+            and not index.get_acronym_pids(seg_tokens[0])
+            and any(ch in "aeiou" for ch in remove_accents(seg_tokens[0]))
+        )
         if is_unmapped_oov_in_accented:
             f_candidates = _filter_connected_oov_candidates(index, f_candidates)
         if not f_candidates:
@@ -404,6 +434,7 @@ def query_with_context(
         )
 
         next_beam: list[tuple[list[str], int, int, int, int, list[str], int, str, float, list[EditSpan]]] = []
+        seg_is_known_shorthand = len(seg_tokens) == 1 and seg_tokens[0] in index.unaccented_map
         for bw, wt, tcs, tcf, tm, mw, _ld, _ls, mp, ed_list in sentence_beam:
             left_ctx = bw
             scored: list[tuple[tuple, QueryMatch, tuple[int, int, int, int, str]]] = []
@@ -417,10 +448,25 @@ def query_with_context(
                     and (f_m.superstring_diff == 0 or (0 < f_m.superstring_diff <= max_diff_k and len(f_m.phrase.split()) >= 4))
                     and len(f_m.phrase.split()) >= 2
                 )
+                f_ws = f_m.phrase.split()
+                both_conn_t2 = (
+                    0
+                    if (
+                        tier == 2
+                        and left_ctx
+                        and right_ctx
+                        and index.fwd_graph.get(left_ctx[-1], {}).get(f_ws[0], 0) > 0
+                        and index.fwd_graph.get(f_ws[-1], {}).get(right_ctx[0], 0) > 0
+                    )
+                    else (1 if (tier == 2 and left_ctx and right_ctx) else 0)
+                )
+                shorthand_split_t2 = 1 if (seg_is_known_shorthand and tier == 2 and span_len == 1 and len(f_ws) > 1) else 0
                 sort_k = (
                     1 if f_m.superstring_diff == -1 else 0,
                     f_m.missing_count,
                     4 if f_stands else tier,
+                    both_conn_t2,
+                    shorthand_split_t2,
                     -span_len if tier <= 3 else 0,
                     diff_rank,
                     -(ctx_freq if tier <= 3 else f_m.freq),
@@ -437,6 +483,12 @@ def query_with_context(
                 and scored
                 and scored[0][2][0] >= 4
                 and len(scored[0][1].phrase.split()) <= 2
+            ) or (
+                is_unmapped_vowel_oov_in_unaccented
+                and (left_ctx or right_ctx)
+                and scored
+                and scored[0][2][0] >= 4
+                and scored[0][1].superstring_diff == -1
             ) or (
                 left_is_code
                 and scored
@@ -494,6 +546,9 @@ def query_with_context(
                 x[1],
                 -x[2],
                 x[4],
+                x[6] if x[6] >= 0 else 0,
+                index.count_broken_edges(x[0] + right_ctx) if x[6] >= 0 else 0,
+                len(x[0]) if (seg_is_known_shorthand and x[6] >= 0 and x[2] == 1) else 0,
                 -x[3] if x[6] >= 0 else 0,
                 -x[8],
             )

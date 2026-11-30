@@ -4,7 +4,7 @@ import shutil
 import time
 
 from factotum.builder import make_tree
-from factotum.builder.extractor import process_document
+from factotum.builder.extractor import process_documents_corpus
 from factotum.core.doc_reader import read_single_file
 from factotum.core.extension import format_duration, init_console, print_progress
 from factotum.engine import GraphQueryEngine
@@ -102,15 +102,10 @@ def add_data_flow(engine: GraphQueryEngine) -> None:
         f"\n>> Đã đọc {len(docs)} file mới ({total_words:,} từ) trong {time.perf_counter() - t0:.4f} s."
     )
 
-    done_words = 0
     t_extract = time.perf_counter()
-    for idx, (doc_path, raw_str) in enumerate(docs, start=1):
-        print(f"\n[{idx}/{len(docs)}] Đang trích xuất cụm lõi: {doc_path.name}...")
-        process_document(doc_path.name, raw_str)
-        done_words += len(raw_str.split())
-        print_progress(
-            done_words, total_words, t_extract, label="Trích xuất", unit="từ"
-        )
+    print(f"\n>> Đang trích xuất cụm lõi tích luỹ liên văn bản trên {len(docs)} file...")
+    process_documents_corpus([(doc_path.name, raw_str) for doc_path, raw_str in docs])
+    print_progress(total_words, total_words, t_extract, label="Trích xuất", unit="từ")
 
     print(
         f">> Xong bước trích xuất ({format_duration(time.perf_counter() - t_extract)}). "

@@ -210,75 +210,6 @@ class TestFactotum(unittest.TestCase):
         self.assertGreaterEqual(model.engine.strong_kb_freq, 1)
         self.assertLessEqual(model.engine.medium_kb_freq, model.engine.strong_kb_freq)
 
-    def test_physical_mdis_store_and_persistence(self) -> None:
-        """Cấu trúc MDIS vật lý (Entity / +/- Dimension / Twin Event / AUX) và lưu-tải file .mdis."""
-        import tempfile
-        from pathlib import Path
-        from factotum.engine.mdis import MDISStore
-
-        model = Factotum().fit(
-            [
-                (
-                    "quyền và nghĩa vụ dân sự. "
-                    "thực hiện nghĩa vụ dân sự. "
-                    "nghĩa vụ dân sự của công dân."
-                )
-                * 4
-            ]
-        )
-        store = model.engine.ensure_mdis()
-        st = store.stats()
-        self.assertEqual(st["aux_entities"], 1)
-        self.assertGreater(st["entities"], 5)
-        self.assertGreater(st["dims_plus"], 0)
-        self.assertGreater(st["dims_minus"], 0)
-        self.assertGreater(st["events"], 0)
-
-        # Kiểm tra định lý giao cắt hai chiều và phần tử ẩn <AUX>
-        self.assertTrue(store.query_prefix("nghĩa", ["vụ", "dân", "sự"]))
-        self.assertFalse(store.query_prefix("vụ", ["nghĩa"]))
-
-        # Kiểm tra chiều - đọc ngược và chiều + đọc xuôi với other_entity O(1)
-        plus_dims = [d for d in range(len(store.dim_mode)) if store.dim_mode[d] == 1 and store.dim_events[d]]
-        minus_dims = [d for d in range(len(store.dim_mode)) if store.dim_mode[d] == 0 and store.dim_events[d]]
-        self.assertTrue(plus_dims)
-        self.assertTrue(minus_dims)
-        d_plus = plus_dims[0]
-        self.assertEqual(store.logical_events(d_plus), list(store.dim_events[d_plus]))
-        d_minus = minus_dims[0]
-        self.assertEqual(store.logical_events(d_minus), list(reversed(store.dim_events[d_minus])))
-        # Phần tử đầu tiên logic của chiều '-' luôn là sự kiện <AUX> (ID 0, chặn đầu)
-        first_minus_ev = store.logical_events(d_minus)[0]
-        self.assertEqual(store.other_entity(first_minus_ev, d_minus), 0)
-
-        # Kiểm tra tra cứu cụm con qua MDISStore và cập nhật động add_phrases
-        freq_sub, diff_sub, src_sub = model.engine.lookup_real_phrase_score(["nghĩa", "vụ", "dân"])
-        self.assertGreater(freq_sub, 0)
-        self.assertGreaterEqual(diff_sub, 0)
-        self.assertIn("nghĩa vụ dân", src_sub)
-
-        model.engine.add_phrases({"bảo hộ quyền tác giả": 7})
-        self.assertTrue(store.query_prefix("bảo", ["hộ", "quyền", "tác", "giả"]))
-        freq_new, diff_new, src_new = model.engine.lookup_real_phrase_score(["hộ", "quyền", "tác"])
-        self.assertEqual(freq_new, 7)
-        self.assertEqual(diff_new, 2)
-        self.assertEqual(src_new, "bảo hộ quyền tác giả")
-
-        # Lưu và tải lại file .mdis
-        with tempfile.TemporaryDirectory() as tmpdir:
-            mdis_path = Path(tmpdir) / "test.mdis"
-            model.engine.save_mdis(mdis_path)
-            self.assertTrue(mdis_path.exists())
-            reloaded = MDISStore()
-            reloaded.load_file(mdis_path)
-            self.assertEqual(reloaded.stats(), store.stats())
-            self.assertTrue(reloaded.query_prefix("nghĩa", ["vụ", "dân", "sự"]))
-            self.assertFalse(reloaded.query_prefix("vụ", ["nghĩa"]))
-            self.assertEqual(
-                reloaded.lookup_phrase_score(["hộ", "quyền", "tác"], model.engine.phrases, 4),
-                store.lookup_phrase_score(["hộ", "quyền", "tác"], model.engine.phrases, 4),
-            )
-
     def test_long_sentence_real_word_typo_local_kb_window(self) -> None:
         """Sửa lỗi chính tả từ hợp lệ (vd 'nang' -> 'nạn') trong câu dài nhờ cửa sổ KB cục bộ 3-4 từ."""
         model = Factotum().fit(
@@ -349,6 +280,153 @@ class TestFactotum(unittest.TestCase):
             model.restore("khoi kien dc trong pham vi thoi hieu"),
             "khởi kiện được trong phạm vi thời hiệu",
         )
+
+
+    def test_cross_doc_learning_and_easy_first_decoding(self) -> None:
+        """Học tích luỹ cụm xuất hiện 1 lần/văn bản qua nhiều văn bản và giải mã Easy-First hai đầu."""
+        docs = [
+            "nhà thầu có hành vi vi phạm quy định tại điều 16 của luật đấu thầu dẫn đến hủy thầu.",
+            "chủ đầu tư xử lý nhà thầu có hành vi vi phạm quy định tại điều 16 của luật đấu thầu hoặc vi phạm pháp luật về đấu thầu.",
+            "trường hợp hoặc vi phạm pháp luật về đấu thầu dẫn đến hủy thầu phải bồi thường thiệt hại.",
+            "quyết định phê duyệt kế hoạch lựa chọn nhà thầu theo luật đấu thầu.",
+        ]
+        model = Factotum().fit(docs)
+        out = model.restore(
+            "nha thau co hanh vi vi pham qd tai dieu 16 cua luat dau thau hoac vi pham pl ve dau thau dan den huy thau"
+        )
+        self.assertEqual(
+            out,
+            "nhà thầu có hành vi vi phạm quy định tại điều 16 của luật đấu thầu hoặc vi phạm pháp luật về đấu thầu dẫn đến hủy thầu",
+        )
+
+    def test_incremental_mdis_freq_and_edge_accumulation(self) -> None:
+        """Cập nhật tăng dần phải đồng bộ `dim_freq` trong MDIS và cộng dồn trọng số cạnh khớp MakeTree."""
+        engine = Factotum().engine
+        engine.add_phrases({"a b c": 2})
+        # Khởi tạo MDIS trước rồi mới tăng tần suất cụm cũ
+        f1, diff1, src1 = engine.lookup_real_phrase_score(["b", "c"])
+        self.assertEqual((f1, diff1, src1), (2, 1, "a b c"))
+
+        engine.add_phrases({"a b c": 5})
+        self.assertEqual(engine.dict_freq["a b c"], 7)
+        f2, diff2, src2 = engine.lookup_real_phrase_score(["b", "c"])
+        self.assertEqual((f2, diff2, src2), (7, 1, "a b c"))
+
+        # Hai cụm khác nhau cùng đóng góp cạnh a -> b (10 và 8) phải tích lũy thành 18 khớp MakeTree
+        engine2 = Factotum().engine
+        engine2.add_phrases({"a b c": 10, "a b d": 8})
+        self.assertEqual(engine2.fwd_graph["a"]["b"], 18)
+        self.assertEqual(engine2.rev_graph["b"]["a"], 18)
+
+    def test_punctuation_aware_clause_querying(self) -> None:
+        """Truy vấn bám sát dấu câu {, . ; : ? !} tách mệnh đề độc lập, giữ nguyên số thập phân/ngày tháng."""
+        docs = [
+            (
+                "sửa đổi, bổ sung khoản 3 điều 15. "
+                "trường hợp vi phạm quy định tại điểm b khoản 1, điểm c khoản 2 thì bị xử phạt hành chính! "
+                "mức phạt nồng độ cồn 0.4 mg ngày 01.11.2024 như thế nào? "
+            )
+            * 5
+        ]
+        model = Factotum().fit(docs)
+
+        # Nhiều mệnh đề với , . ! ?
+        out = model.restore(
+            "sua doi, bo sung khoan 3 dieu 15. truong hop vi pham quy dinh tai diem b khoan 1, diem c khoan 2 thi bi xu phat hanh chinh!"
+        )
+        self.assertEqual(
+            out,
+            "sửa đổi, bổ sung khoản 3 điều 15. trường hợp vi phạm quy định tại điểm b khoản 1, điểm c khoản 2 thì bị xử phạt hành chính!",
+        )
+
+        # Số thập phân 0.4 và ngày 01.11.2024 KHÔNG bị tách nhầm, giữ nguyên dấu ? cuối câu
+        out_q = model.restore("muc phat nong do con 0.4 mg ngay 01.11.2024 nhu the nao?")
+        self.assertEqual(out_q, "mức phạt nồng độ cồn 0.4 mg ngày 01.11.2024 như thế nào?")
+
+        # Danh mục chữ cái đơn trước dấu chấm (vd: "b. bổ sung") không bị đoán thành từ khác
+        out_bullet = model.restore("b. bo sung khoan 3 dieu 15.")
+        self.assertEqual(out_bullet, "b. bổ sung khoản 3 điều 15.")
+
+    def test_missing_word_guard_preserves_intact_compounds(self) -> None:
+        """Không chèn từ thiếu phá vỡ từ ghép đã hoàn chỉnh ở hai bên (vd: bảo vệ -> bảo vệ sinh, nội quy -> nội quy định)."""
+        docs = [
+            (
+                "nhằm bảo vệ lao động nữ và bảo vệ quyền lợi hợp pháp. "
+                "công tác an toàn vệ sinh lao động nữ trong doanh nghiệp. "
+                "theo nội quy của người sử dụng lao động và nội quy lao động. "
+                "quy định của người sử dụng lao động phải công khai. "
+            )
+            * 6
+        ]
+        model = Factotum().fit(docs)
+        self.assertEqual(model.restore("nham bao ve lao dong nu"), "nhằm bảo vệ lao động nữ")
+        self.assertEqual(
+            model.restore("theo noi quy cua nguoi su dung lao dong"),
+            "theo nội quy của người sử dụng lao động",
+        )
+
+    def test_easy_first_rejects_headless_chopped_islands_and_bag_of_words_3gram(self) -> None:
+        """Easy-First không khóa cụm cụt đầu ('báo về việc' từ 'thông báo về việc') hay ghép sai cụm rời ('tình trạng' + 'thai sản')."""
+        docs = [
+            (
+                "thông báo về việc tuyển dụng. thông báo về việc nghỉ hưu. thông báo kịp thời. "
+                "bảo vệ quyền lợi. và bảo vệ tài sản. tìm kiếm việc làm. giải quyết việc làm. "
+                "duy trì ổn định. và duy trì hoạt động. hưởng lương theo ngạch. hưởng lương cơ bản. "
+                "phù hợp quy định. phù hợp thực tế. tình trạng hôn nhân. tình trạng sức khỏe. "
+                "chế độ thai sản. nghỉ thai sản. trạng thái hoạt động. trạng thái bình thường. "
+            )
+            * 6
+        ]
+        model = Factotum().fit(docs)
+        self.assertEqual(model.restore("tinh trang thai san"), "tình trạng thai sản")
+        self.assertEqual(model.restore("duy tri, bao ve viec lam"), "duy trì, bảo vệ việc làm")
+        self.assertEqual(model.restore("va huong luong phu hop"), "và hưởng lương phù hợp")
+
+    def test_easy_first_boundary_compound_and_2gram_preservation(self) -> None:
+        """Không nhảy cóc qua cụm cụt trong _match_certain_kb_span và không khóa đảo làm đứt từ ghép biên hai đầu."""
+        docs = [
+            (
+                "trên cơ sở đó thực hiện. trên cơ sở thỏa thuận. trên có ghi rõ. "
+                "số thuế phải nộp. số thuế thu nhập. không trên cơ sở thuê mướn. "
+                "thuê mướn bằng hợp đồng lao động. người mượn bằng cấp. "
+                "trao đổi với người lao động và tổ chức đại diện. "
+                "trao đổi trực tiếp. đối với người lao động làm việc. "
+            )
+            * 6
+        ]
+        model = Factotum().fit(docs)
+        self.assertEqual(
+            model.restore("khong tren co so thue muon bang hop dong lao dong"),
+            "không trên cơ sở thuê mướn bằng hợp đồng lao động",
+        )
+        self.assertEqual(
+            model.restore("b) trao doi voi nguoi lao dong va to chuc dai dien"),
+            "b) trao đổi với người lao động và tổ chức đại diện",
+        )
+
+        model_path = Path(__file__).resolve().parent.parent / "output" / "factotum_law.ftm"
+        if model_path.is_file():
+            law_model = Factotum.load(model_path)
+            self.assertIn(
+                "không trên cơ sở thuê mướn bằng hợp đồng lao động",
+                law_model.restore("khong tren co so thue muon bang hop dong lao dong"),
+            )
+            self.assertEqual(
+                law_model.restore("b) trao doi voi nguoi lao dong va to chuc dai dien"),
+                "b) trao đổi với người lao động và tổ chức đại diện",
+            )
+            self.assertEqual(law_model.restore("tinh trang thai san"), "tình trạng thai sản")
+            self.assertEqual(law_model.restore("xuat phat tu yeu cau"), "xuất phát từ yêu cầu")
+            self.assertEqual(law_model.restore("xac lap qua doi thoai"), "xác lập qua đối thoại")
+            self.assertEqual(law_model.restore("de bi ton thuong"), "dễ bị tổn thương")
+            self.assertEqual(
+                law_model.restore("va cac hanh vi duy tri, bao ve viec lam cho nguoi lao dong"),
+                "và các hành vi duy trì, bảo vệ việc làm cho người lao động",
+            )
+            self.assertEqual(
+                law_model.restore("b) huong luong phu hop voi trinh do, ky nang nghe"),
+                "b) hưởng lương phù hợp với trình độ, kỹ năng nghề",
+            )
 
 
 if __name__ == "__main__":

@@ -76,6 +76,17 @@ def expand_query_variants(index: GraphIndex, raw_query: str) -> list[list[list[s
         elif (len(tok) == 1 or is_vn) and (tok in ua_map or no_accent in ua_map):
             cands = ua_map.get(tok) or ua_map[no_accent]
             per_token_options.append([[cands]])
+        elif (
+            len(tok) >= 2
+            and not is_vn
+            and tok in real_vocab
+            and tok not in ua_map
+            and no_accent not in ua_map
+            and not index.get_acronym_pids(no_accent)
+        ):
+            # Từ ngoại lai / ký hiệu chuẩn có thật trong KB (vd: 'hiv', 'internet', 'pdf', 'asean', 'epc', 'axit')
+            # và không phải viết tắt cụm tiếng Việt: giữ nguyên thay vì băm vụn thành chữ cái rời.
+            per_token_options.append([[[tok]]])
         elif len(tok) == 2 and not is_vn:
             opts_2: list[list[list[str]]] = []
             cands_1w = ua_map.get(tok) or ua_map.get(no_accent)
@@ -217,9 +228,24 @@ def direct_kb_search(
                 sub_words = p_words[start : start + L]
                 sub_phrase = " ".join(sub_words)
                 prev_rk = best_rk_by_phrase.get(sub_phrase)
+                if prev_rk is not None and diff_direct > prev_rk[2] and prev_rk[0] == 0:
+                    continue
+                cand_free = index.free_phrase_freq(sub_phrase) if diff_direct == 0 else -1
+                chopped = (
+                    (cand_free < p_freq - cand_free)
+                    if diff_direct == 0
+                    else (
+                        index.is_chopped_subphrase(sub_words, p_words, start)
+                        if p_freq >= index.strong_kb_freq
+                        else False
+                    )
+                )
+                sort_f = cand_free if (diff_direct == 0 and cand_free >= 0) else p_freq
                 if prev_rk is not None:
-                    # Nhanh: nếu diff lớn hơn hoặc bằng nhau nhưng freq nhỏ hơn thì bỏ qua không cần tính markov_prob
-                    if diff_direct > prev_rk[2] or (diff_direct == prev_rk[2] and -p_freq > prev_rk[3]):
+                    # Nhanh: nếu diff lớn hơn hoặc bằng nhau nhưng tần suất hiệu dụng nhỏ hơn thì bỏ qua
+                    if diff_direct > prev_rk[2] or (
+                        diff_direct == prev_rk[2] and not prev_rk[0] < 3 and -sort_f > prev_rk[3]
+                    ):
                         continue
                 m_prob = 1.0
                 for i in range(L - 1):
@@ -233,6 +259,8 @@ def direct_kb_search(
                     source_phrase=p_str,
                     missing_words=[],
                     markov_prob=m_prob,
+                    free_freq=cand_free,
+                    is_chopped=chopped,
                 )
                 rk = rank_key(cand)
                 if prev_rk is None or rk < prev_rk:
@@ -241,10 +269,21 @@ def direct_kb_search(
 
     strong_f = index.strong_kb_freq
     strong_zero_miss = sum(
-        1 for m in matches_by_phrase.values() if m.superstring_diff == 0 or m.freq >= strong_f
+        1
+        for m in matches_by_phrase.values()
+        if not m.is_chopped and (m.superstring_diff == 0 or m.freq >= strong_f)
     )
-    is_pure_acronym = all(len(col) > 15 for col in columns)
-    if not allow_missing or L < 2 or strong_zero_miss >= 3 or (is_pure_acronym and strong_zero_miss >= 1):
+    ua_map_ref = index.unaccented_map
+    is_pure_acronym = all(
+        bool(col) and col is ua_map_ref.get(remove_accents(col[0])[:1]) for col in columns
+    )
+    min_p_len = min((k for k in index.len_to_phrases if k > 1), default=0)
+    if (
+        not allow_missing
+        or L < 2
+        or strong_zero_miss >= 3
+        or (is_pure_acronym and (strong_zero_miss >= 1 or min_p_len == 0 or L < min_p_len + min_p_len))
+    ):
         return list(matches_by_phrase.values())
 
     if reusable_col_common is not None:
@@ -255,6 +294,7 @@ def direct_kb_search(
             miss_sets.append(index.get_len_range_pids(L + 1, L + 1 + max_diff_k))
         miss_sets.sort(key=len)
         miss_common = miss_sets[0].intersection(*miss_sets[1:])
+    has_exact_zero = any(m.superstring_diff == 0 for m in matches_by_phrase.values())
     min_len_miss = L + 1
     max_len_miss = L + 1 + max_diff_k
     for pid in miss_common:
@@ -266,7 +306,9 @@ def direct_kb_search(
         for start in range(diff_miss + 1):
             if p_words[start] not in col_0 or p_words[start + L] not in col_last:
                 continue
-            for gap_i in range(1, L):
+            gap_lo = min_p_len if is_pure_acronym else 1
+            gap_hi = (L - min_p_len + 1) if is_pure_acronym else L
+            for gap_i in range(gap_lo, gap_hi):
                 ok = True
                 for i in range(1, gap_i):
                     if p_words[start + i] not in col_sets[i]:
@@ -283,11 +325,37 @@ def direct_kb_search(
                 mid_word = p_words[start + gap_i]
                 if is_class_token(mid_word):
                     continue
+                left_nb = p_words[start + gap_i - 1]
+                right_nb = p_words[start + gap_i + 1]
+                if (mid_word == left_nb or mid_word == right_nb) and index.dict_freq.get(
+                    f"{left_nb} {mid_word} {right_nb}", 0
+                ) == 0:
+                    continue
+                ua_mid = remove_accents(mid_word)
+                if (ua_mid == remove_accents(left_nb) and mid_word != left_nb) or (
+                    ua_mid == remove_accents(right_nb) and mid_word != right_nb
+                ):
+                    continue
                 sub_words = p_words[start : start + L + 1]
                 sub_phrase = " ".join(sub_words)
                 prev_rk = best_rk_by_phrase.get(sub_phrase)
                 if prev_rk is not None and prev_rk[1] == 0:
                     continue
+                if has_exact_zero:
+                    chopped_m = False
+                elif diff_miss == 0:
+                    free_m = index.free_phrase_freq(sub_phrase)
+                    chopped_m = free_m < p_freq - free_m
+                else:
+                    chopped_m = index.is_chopped_subphrase(sub_words, p_words, start)
+                    if (
+                        L == 2
+                        and index.dict_freq.get(sub_phrase, 0) == 0
+                        and start > 0
+                        and index.dict_freq.get(f"{p_words[start - 1]} {sub_words[0]}", 0)
+                        > index.dict_freq.get(f"{sub_words[0]} {sub_words[1]}", 0)
+                    ):
+                        continue
                 m_prob = 1.0
                 for i in range(L):
                     nbrs = fwd_prob.get(sub_words[i])
@@ -300,6 +368,7 @@ def direct_kb_search(
                     source_phrase=p_str,
                     missing_words=[mid_word],
                     markov_prob=m_prob,
+                    is_chopped=chopped_m,
                 )
                 rk = rank_key(cand)
                 if prev_rk is None or rk < prev_rk:

@@ -22,19 +22,42 @@ def _count_strong_acronym_kb_hits(
     n = len(words)
     dict_freq = index.dict_freq
     ua_map = index.unaccented_map
+    abbrev_pos = {
+        pos
+        for ev in edits
+        if ev.kind == "abbrev"
+        for pos in range(ev.start, ev.end)
+    }
     hits = 0
     for e in edits:
         if e.kind == "acronym" and 0 <= e.start < e.end <= n:
             span = e.end - e.start
-            if dict_freq.get(" ".join(words[e.start : e.end]), 0) >= 5:
-                # Với viết tắt 2 chữ cái mà từ đầu đã là giải mã 1 từ hợp lệ (vd: 'dc' -> 'được' + 'chào', 'ng' -> 'người' + 'gây'),
-                # chỉ cộng điểm ưu tiên bung 2 từ khi cụm 2 từ đó nối được vào cụm KB >= 3 từ với ngữ cảnh kề bên.
-                if span == 2 and e.orig in ua_map and words[e.start] in ua_map[e.orig]:
-                    has_ctx3 = (
-                        (e.start > 0 and dict_freq.get(" ".join(words[e.start - 1 : e.end]), 0) > 0)
-                        or (e.end < n and dict_freq.get(" ".join(words[e.start : e.end + 1]), 0) > 0)
+            sub = words[e.start : e.end]
+            if dict_freq.get(" ".join(sub), 0) >= 5:
+                # Với khối viết tắt bung thêm từ có chứa token đã có giải mã 1 từ hợp lệ
+                # (vd: 'dc' -> 'được chào' / 'được cấp' / 'điều chỉnh' thay vì 'được'),
+                # chỉ cộng điểm ưu tiên bung thêm từ khi cụm bung nối được vào cụm KB với từ ngữ cảnh thật kề bên.
+                orig_toks = e.orig.split()
+                splits_known_shorthand = span > len(orig_toks) and any(
+                    tok in ua_map for tok in orig_toks
+                )
+                if splits_known_shorthand:
+                    fwd = index.fwd_graph
+                    left_edge_ok = e.start == 0 or fwd.get(words[e.start - 1], {}).get(words[e.start], 0) > 0
+                    right_edge_ok = e.end == n or fwd.get(words[e.end - 1], {}).get(words[e.end], 0) > 0
+                    if not (left_edge_ok and right_edge_ok):
+                        continue
+                    left_ctx_ok = (
+                        e.start > 0
+                        and (e.start - 1) not in abbrev_pos
+                        and dict_freq.get(" ".join(words[e.start - 1 : e.end]), 0) > 0
                     )
-                    if not has_ctx3:
+                    right_ctx_ok = (
+                        e.end < n
+                        and e.end not in abbrev_pos
+                        and dict_freq.get(" ".join(words[e.start : e.end + 1]), 0) > 0
+                    )
+                    if not (left_ctx_ok or right_ctx_ok):
                         continue
                 hits += 1
     return hits
@@ -47,7 +70,7 @@ def _broken_edge_nfd_distortion(
 ) -> tuple[float, int]:
     """Tính tổng độ biến dạng NFD + dấu thanh tại các token bị đứt toàn bộ cạnh nối (P_markov = 0)."""
     n = len(words)
-    if n == 0 or len(orig_tokens) != n:
+    if n < 3 or len(orig_tokens) != n:
         return (0.0, 0)
     fwd = index.fwd_graph
     real_vocab = index.real_vocab
@@ -79,16 +102,47 @@ def _broken_edge_nfd_distortion(
     return (round(total_c, 4), total_tones)
 
 
+def _count_acronym_domain_closure(
+    index: GraphIndex,
+    match: QueryMatch,
+    orig_tokens: list[str],
+    words: list[str],
+) -> int:
+    """
+    Với khối viết tắt đa từ ghép Markov (`dict_freq == 0`), kiểm tra tính đóng ngữ nghĩa đầu-cuối:
+    từ chủ thể đầu `w_0` và cụm thuộc tính cuối `(w_{-2}, w_{-1})` có tạo thành cụm danh từ đảo chuẩn
+    `w_{-2} w_{-1} w_0` trong KB mạnh hay không (vd: 'xe không có biển số' <-> 'biển số xe').
+    """
+    edits = _resolve_edits(match, orig_tokens, words)
+    if not edits:
+        return 0
+    n = len(words)
+    dict_freq = index.dict_freq
+    strong_f = index.strong_kb_freq
+    min_p_len = min((k for k in index.len_to_phrases if k > 1), default=0)
+    if min_p_len == 0:
+        return 0
+    hits = 0
+    for e in edits:
+        if e.kind == "acronym" and 0 <= e.start < e.end <= n:
+            sub = words[e.start : e.end]
+            if len(sub) > min_p_len and len(set(sub)) == len(sub) and dict_freq.get(" ".join(sub), 0) == 0:
+                if dict_freq.get(f"{sub[-2]} {sub[-1]} {sub[0]}", 0) >= strong_f:
+                    hits += 1
+    return hits
+
+
 def _deep_rerank_score(
     index: GraphIndex,
     m: QueryMatch,
     orig_tokens: list[str],
-) -> tuple[int, int, int, int, int, int, float, tuple[float, int], float, int]:
+) -> tuple[int, int, int, int, int, int, int, float, tuple[float, int], float, int]:
     """Khóa xếp hạng tổng thể toàn câu theo hạng bằng chứng, cụm viết tắt KB, cạnh đứt, độ phủ KB, biến dạng NFD khi đứt cạnh và Markov."""
     words = m.phrase.split()
     is_acr_exp = m.missing_count == 0 and len(words) > len(orig_tokens)
     broken_edges, _kb_covered, weighted_kb, kb4_plus_hits, kb3_hits, _ = _sentence_global_metrics(index, words)
     acr_kb_hits = _count_strong_acronym_kb_hits(index, m, orig_tokens, words) if is_acr_exp else 0
+    acr_closure = _count_acronym_domain_closure(index, m, orig_tokens, words) if is_acr_exp else 0
     broken_dist = (
         _broken_edge_nfd_distortion(index, orig_tokens, words)
         if (broken_edges > 0 and round(m.confidence, 4) <= 0.12)
@@ -103,6 +157,7 @@ def _deep_rerank_score(
         broken_edges,
         0 if (is_acr_exp and m.context_tier > 0) else -weighted_kb,
         0 if is_acr_exp else -(kb4_plus_hits + kb3_hits),
+        -acr_closure,
         # Nhánh Markov thuần (tier == 5): so tổng log-probability toàn câu trước confidence
         # để tránh thiên lệch chia độ dài (tách 1 từ thành 2 từ làm tăng giả tạo logP / n_steps).
         0.0 if (tier == 5 and m.missing_count == 0) else -round(m.confidence, 4),
@@ -148,12 +203,13 @@ def review_matches(
             seen_phrases.add(rm.phrase)
             repaired_matches.append(rm)
         if idx_m < deep_limit and rm.superstring_diff < 0 and rm.missing_count == 0:
-            rm_words = rm.phrase.split()
-            rm_edits = list(_resolve_edits(rm, orig_tokens, rm_words))
-            bridged = _try_bridge_broken_edge_by_overlapping_kb(index, rm, rm_words, rm_edits)
-            if bridged is not None and bridged.phrase not in seen_phrases:
-                seen_phrases.add(bridged.phrase)
-                repaired_matches.append(bridged)
+            for base_m in ((rm, m) if rm.phrase != m.phrase and m.superstring_diff < 0 and m.missing_count == 0 else (rm,)):
+                bm_words = base_m.phrase.split()
+                bm_edits = list(_resolve_edits(base_m, orig_tokens, bm_words))
+                bridged = _try_bridge_broken_edge_by_overlapping_kb(index, base_m, bm_words, bm_edits)
+                if bridged is not None and bridged.phrase not in seen_phrases:
+                    seen_phrases.add(bridged.phrase)
+                    repaired_matches.append(bridged)
 
     if check_dangling:
         had_dangling = any(is_dangling_phrase(m.phrase) for m in repaired_matches)

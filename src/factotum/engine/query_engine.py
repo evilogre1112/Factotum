@@ -1,7 +1,14 @@
 from itertools import product
 import math
+import re
 
 from factotum.engine.context import is_normalized_anchor, query_with_context
+from factotum.engine.easy_first import (
+    find_certain_islands,
+    is_hard_token,
+    is_multi_char_hard_token,
+    try_easy_first_decode,
+)
 from factotum.core.extension import (
     _AMBIGUOUS_ROMAN,
     _ROMAN_PREFIX_WORDS,
@@ -18,9 +25,56 @@ from factotum.engine.models import (
     QueryMatch,
     build_edit_spans,
     compute_confidence,
+    effective_log_prob,
     finalize_matches,
     rank_key,
 )
+
+# Tách ranh giới mệnh đề khi truy vấn theo dấu câu {, . ; : ? ! … \n};
+# bảo vệ dấu chấm giữa hai ký tự từ/số (vd: 0.4, 01.11.2024, c.9, chinhphu.vn)
+# và dấu phẩy/hai chấm giữa hai chữ số (vd: 0,5, 1,000, 08:30).
+_QUERY_CLAUSE_SPLIT_RE = re.compile(
+    r"((?:(?<!\w)\.|(?:\.(?!\w))|(?<!\d)[,:]|[,:](?!\d)|[;?!…\n\r])+)"
+)
+
+
+def _normalize_clause_sep(raw_sep: str) -> str:
+    """Chuẩn hóa cụm dấu câu ngăn cách mệnh đề (giữ nguyên dấu câu và dấu xuống dòng nếu có)."""
+    if not raw_sep:
+        return ""
+    if "\n" in raw_sep or "\r" in raw_sep:
+        prefix = re.sub(r"[\r\n\s]+", "", raw_sep)
+        return f"{prefix}\n" if prefix else "\n"
+    return raw_sep.strip()
+
+
+_LEADING_BULLET_PAREN_RE = re.compile(r"^\s*([a-zA-ZđĐ0-9])\)\s+(.+)$", re.DOTALL)
+
+
+def _split_query_clauses(raw_query: str) -> list[tuple[list[str], str, str]]:
+    """Tách chuỗi truy vấn thành danh sách (orig_tokens, raw_clause_text, trailing_sep) theo dấu câu."""
+    parts = _QUERY_CLAUSE_SPLIT_RE.split(raw_query)
+    clauses: list[list] = []
+    for idx in range(0, len(parts), 2):
+        seg = parts[idx]
+        raw_sep = parts[idx + 1] if idx + 1 < len(parts) else ""
+        norm_sep = _normalize_clause_sep(raw_sep)
+        m_bul = _LEADING_BULLET_PAREN_RE.match(seg)
+        if m_bul:
+            b_tok = clean_word(m_bul.group(1))
+            if b_tok:
+                clauses.append([[b_tok], m_bul.group(1), ")"])
+            seg = m_bul.group(2)
+        tokens = [cleaned for t in seg.split() if (cleaned := clean_word(t))]
+        if tokens:
+            clauses.append([tokens, seg.strip(), norm_sep])
+        elif norm_sep and clauses:
+            prev_sep = clauses[-1][2]
+            if "\n" in norm_sep and "\n" not in prev_sep:
+                clauses[-1][2] = f"{prev_sep}{norm_sep}"
+            elif not prev_sep:
+                clauses[-1][2] = norm_sep
+    return [(c[0], c[1], c[2]) for c in clauses]
 from factotum.engine.reviewer import review_matches
 from factotum.engine.search import (
     direct_kb_search,
@@ -160,6 +214,37 @@ class GraphQueryEngine(GraphIndex):
         has_anchor = any(anchor_flags)
         has_unknown = not all(anchor_flags)
 
+        if has_unknown:
+            max_kb_l = max(self.len_to_phrases, default=0)
+            min_p_l = min((k for k in self.len_to_phrases if k > 1), default=0)
+            has_multi_hard = any(
+                is_multi_char_hard_token(self, norm_tokens[i], anchor_flags[i]) for i in range(n_raw)
+            )
+            has_long_unacc_hard = (
+                not sentence_has_accent
+                and min_p_l > 0
+                and n_raw >= (min_p_l + min_p_l + min_p_l)
+                and any(is_hard_token(self, norm_tokens[i], anchor_flags[i]) for i in range(n_raw))
+            )
+            exceeds_pair_horizon = False
+            if max_kb_l > 0 and n_raw > max_kb_l:
+                exceeds_pair_horizon = True
+            elif min_p_l > 0 and n_raw >= (min_p_l + min_p_l + min_p_l):
+                exceeds_pair_horizon = len(self.build_kb_horizons(norm_tokens)) > min_p_l
+            # Kích hoạt Easy-First theo bất biến cấu trúc: khi câu vượt quá phạm vi ghép đôi KB trực tiếp
+            # hoặc chứa token khó đa ký tự / viết tắt trên câu chưa có dấu đủ dài.
+            if exceeds_pair_horizon or (has_multi_hard and not sentence_has_accent) or has_long_unacc_hard:
+                ef_matches = try_easy_first_decode(
+                    self,
+                    norm_tokens,
+                    top_k=top_k,
+                    allow_missing=allow_missing,
+                    max_diff_k=max_diff_k,
+                    sentence_has_accent=sentence_has_accent,
+                )
+                if ef_matches:
+                    return _restore_class_tokens(ef_matches, class_slots)
+
         if has_anchor and has_unknown:
             ctx_matches = query_with_context(
                 self,
@@ -271,7 +356,7 @@ class GraphQueryEngine(GraphIndex):
             if not added_miss and n_raw >= 3:
                 broken_positions = [
                     i for i in range(1, n_raw)
-                    if self.fwd_graph.get(norm_tokens[i - 1], {}).get(norm_tokens[i], 0) == 0
+                    if self.is_bridgeable_gap(norm_tokens[i - 1], norm_tokens[i])
                 ]
                 if broken_positions:
                     cur_tokens = list(norm_tokens)
@@ -288,6 +373,8 @@ class GraphQueryEngine(GraphIndex):
                             if is_class_token(mid_w) or right_w not in self.fwd_graph.get(mid_w, ()):
                                 continue
                             trial = cur_tokens[:gap_i] + [mid_w] + cur_tokens[gap_i:]
+                            if not self.preserves_neighbor_compounds(trial, gap_i, max_diff_k=max_diff_k):
+                                continue
                             kb_hit, _ = self.score_kb_bridge(
                                 trial, gap_i, max_diff_k=max_diff_k, require_tail_on_subphrase=True
                             )
@@ -333,6 +420,25 @@ class GraphQueryEngine(GraphIndex):
                     self, norm_tokens, top_k=top_k, max_diff_k=max_diff_k
                 ):
                     all_matches[m.phrase] = m
+            min_p_l = min((k for k in self.len_to_phrases if k > 1), default=0)
+            if (
+                not any(m.superstring_diff >= 0 for m in all_matches.values())
+                and (not all_matches or min(all_matches.values(), key=rank_key).missing_count == 0)
+                and min_p_l > 0
+                and n_raw >= min_p_l + min_p_l
+            ):
+                locked_fb, _, _ = find_certain_islands(self, norm_tokens, sentence_has_accent)
+                if sum(1 for x in locked_fb if x is not None) >= n_raw - 1:
+                    ef_fallback = try_easy_first_decode(
+                        self,
+                        norm_tokens,
+                        top_k=top_k,
+                        allow_missing=allow_missing,
+                        max_diff_k=max_diff_k,
+                        sentence_has_accent=sentence_has_accent,
+                    )
+                    if ef_fallback:
+                        return _restore_class_tokens(ef_fallback, class_slots)
 
         if not any(m.superstring_diff >= 0 for m in all_matches.values()):
             has_nonword = any(
@@ -580,21 +686,165 @@ class GraphQueryEngine(GraphIndex):
         allow_missing: bool = True,
         max_diff_k: int = MAX_SUPERSTRING_DIFF_K,
     ) -> list[QueryMatch]:
-        """Truy vấn khôi phục dấu, viết tắt, thiếu từ và sửa lỗi chính tả cho 1 câu đầu vào."""
-        orig_tokens = [cleaned for t in raw_query.split() if (cleaned := clean_word(t))]
-        if not orig_tokens:
+        """Truy vấn khôi phục dấu, viết tắt, thiếu từ và sửa lỗi chính tả, bám sát ranh giới dấu câu (, . ; : ? !)."""
+        clauses = _split_query_clauses(raw_query)
+        if not clauses:
             return []
-        accented_cnt = sum(1 for t in orig_tokens if t != remove_accents(t))
-        if accented_cnt * 4 < len(orig_tokens):
-            horizons = self.build_kb_horizons(orig_tokens)
-            real_phrase_horizons = sum(1 for st, ed in horizons if (ed - st) >= 3)
-            if len(horizons) > 3 and real_phrase_horizons >= 2:
-                return self._query_long_linear_stability(
-                    orig_tokens, horizons, top_k=top_k, allow_missing=allow_missing, max_diff_k=max_diff_k
+
+        if len(clauses) == 1:
+            orig_tokens, raw_clause, trailing_sep = clauses[0]
+            matches = self._query_direct(
+                orig_tokens, raw_clause, top_k=top_k, allow_missing=allow_missing, max_diff_k=max_diff_k
+            )
+            clean_trail = trailing_sep.strip()
+            if clean_trail:
+                for m in matches:
+                    m.phrase = f"{m.phrase}{clean_trail}"
+            return matches
+
+        chosen: list[tuple[QueryMatch, str]] = []
+        last_idx = len(clauses) - 1
+        for idx, (c_tokens, c_raw, c_sep) in enumerate(clauses):
+            is_last = idx == last_idx
+            # Bảo vệ ký hiệu liệt kê đơn lẻ đứng trước dấu chấm/hai chấm/ngoặc đơn (vd: "a.", "b)", "1)")
+            if (
+                len(c_tokens) == 1
+                and len(c_tokens[0]) == 1
+                and (c_tokens[0].isalpha() or c_sep.startswith(")"))
+                and c_sep
+                and c_sep[0] in (".", ":", ")")
+            ):
+                best = QueryMatch(
+                    phrase=c_tokens[0],
+                    freq=self.word_freq.get(c_tokens[0], 1),
+                    missing_count=0,
+                    superstring_diff=0,
+                    source_phrase="",
+                    missing_words=[],
+                    markov_prob=1.0,
+                    markov_log_prob=0.0,
+                    confidence=1.0,
+                    is_fallback=False,
                 )
-        return self._query_direct(
-            orig_tokens, raw_query, top_k=top_k, allow_missing=allow_missing, max_diff_k=max_diff_k
-        )
+            else:
+                c_matches = self._query_direct(
+                    c_tokens,
+                    c_raw,
+                    top_k=1,
+                    allow_missing=allow_missing,
+                    max_diff_k=max_diff_k,
+                    check_dangling=not c_sep.startswith(":"),
+                )
+                if c_matches:
+                    best = c_matches[0]
+                else:
+                    best = QueryMatch(
+                        phrase=" ".join(c_tokens),
+                        freq=0,
+                        missing_count=0,
+                        superstring_diff=-1,
+                        source_phrase="",
+                        missing_words=[],
+                        markov_prob=0.0,
+                        markov_log_prob=0.0,
+                        confidence=0.0,
+                        is_fallback=True,
+                    )
+            chosen.append((best, c_sep))
+
+        # Hậu kiểm biên dấu phẩy cho từ ghép đẳng lập bị tách bởi dấu phẩy (vd: "kết nối cung, cầu lao động")
+        for idx in range(last_idx):
+            m_cur, c_sep = chosen[idx]
+            if c_sep != ",":
+                continue
+            c_tokens = clauses[idx][0]
+            w_cur = m_cur.phrase.split()
+            if not w_cur or not c_tokens:
+                continue
+            last_orig = c_tokens[-1]
+            if last_orig != remove_accents(last_orig):
+                continue
+            w_last = w_cur[-1]
+            if len(w_cur) >= 2 and self.fwd_graph.get(w_cur[-2], {}).get(w_last, 0) > 0:
+                continue
+            w_next_list = chosen[idx + 1][0].phrase.split()
+            if not w_next_list:
+                continue
+            w_next = w_next_list[0]
+            best_coord = w_last
+            best_coord_f = self.dict_freq.get(f"{w_last} {w_next}", 0)
+            for w_cand in self.unaccented_map.get(last_orig, ()):
+                f_pair = self.dict_freq.get(f"{w_cand} {w_next}", 0)
+                if f_pair > best_coord_f:
+                    best_coord_f = f_pair
+                    best_coord = w_cand
+            if best_coord != w_last:
+                w_cur[-1] = best_coord
+                m_cur.phrase = " ".join(w_cur)
+
+        parts: list[str] = []
+        combined_edits: list[EditSpan] = []
+        all_missing_words: list[str] = []
+        total_missing = 0
+        total_log_prob = 0.0
+        has_finite_lp = False
+        word_offset = 0
+
+        for idx, (m, c_sep) in enumerate(chosen):
+            is_last = idx == last_idx
+            parts.append(m.phrase)
+            if c_sep:
+                if is_last:
+                    clean_trail = c_sep.strip()
+                    if clean_trail:
+                        parts.append(clean_trail)
+                elif "\n" in c_sep:
+                    parts.append(c_sep)
+                else:
+                    parts.append(f"{c_sep} ")
+            elif not is_last:
+                parts.append(" ")
+
+            total_missing += m.missing_count
+            if m.missing_words:
+                all_missing_words.extend(m.missing_words)
+            lp = effective_log_prob(m)
+            if math.isfinite(lp):
+                total_log_prob += lp
+                has_finite_lp = True
+            for e in m.edits:
+                combined_edits.append(
+                    EditSpan(
+                        orig=e.orig,
+                        start=e.start + word_offset,
+                        end=e.end + word_offset,
+                        kind=e.kind,
+                    )
+                )
+            word_offset += len(m.phrase.split())
+
+        full_phrase = "".join(parts)
+        avg_conf = sum(m.confidence for m, _ in chosen) / len(chosen)
+        min_freq = min(m.freq for m, _ in chosen)
+        all_fallback = all(m.is_fallback for m, _ in chosen)
+        final_lp = total_log_prob if has_finite_lp else None
+        final_prob = math.exp(total_log_prob) if (has_finite_lp and total_log_prob > -700.0) else 0.0
+
+        return [
+            QueryMatch(
+                phrase=full_phrase,
+                freq=min_freq,
+                missing_count=total_missing,
+                superstring_diff=-1,
+                source_phrase="",
+                missing_words=all_missing_words,
+                markov_prob=final_prob,
+                markov_log_prob=final_lp,
+                confidence=round(avg_conf, 4),
+                is_fallback=all_fallback,
+                edits=combined_edits,
+            )
+        ]
 
 
 def main() -> None:

@@ -21,7 +21,8 @@ def preprocess_tokens(index: GraphIndex, raw_tokens: list[str]) -> tuple[list[st
     real_vocab = index.real_vocab
     ua_map = index.unaccented_map
 
-    for tok in raw_tokens:
+    n_raw = len(raw_tokens)
+    for i, tok in enumerate(raw_tokens):
         if (
             tok in real_vocab
             or (is_valid_vietnamese_syllable(tok) and tok in ua_map)
@@ -29,6 +30,18 @@ def preprocess_tokens(index: GraphIndex, raw_tokens: list[str]) -> tuple[list[st
         ):
             out.append(tok)
             continue
+        if tok == remove_accents(tok) and tok.isalpha():
+            prev_t = raw_tokens[i - 1] if i > 0 else ""
+            next_t = raw_tokens[i + 1] if i + 1 < n_raw else ""
+            prev_init = remove_accents(prev_t)[:1] if (prev_t and prev_t != remove_accents(prev_t)) else ""
+            next_init = remove_accents(next_t)[:1] if (next_t and next_t != remove_accents(next_t)) else ""
+            if (
+                index.get_acronym_pids(tok)
+                or (prev_init and index.get_acronym_pids(prev_init + tok))
+                or (next_init and index.get_acronym_pids(tok + next_init))
+            ):
+                out.append(tok)
+                continue
         collapsed = collapse_repeated_chars(tok)
         if (
             collapsed != tok
@@ -161,7 +174,7 @@ def try_graph_spell_correction(
         for w in cand_pool:
             if w == tok or (not is_nonword and tok_has_tone and w == remove_accents(w)):
                 continue
-            is_ortho = not is_nonword and is_vn_orthographic_confusion(tok, w)
+            is_ortho = is_vn_orthographic_confusion(tok, w)
             if (one_side_ok or at_long_edge) and not is_ortho:
                 continue
             sim = vn_word_similarity(tok, w)
@@ -182,7 +195,16 @@ def try_graph_spell_correction(
             kb_freq, kb_diff, kb_src = _lookup_spell_kb_window(
                 index, fixed_words, i, is_ortho_pair=is_ortho, both_connected=bool(both), max_diff_k=max_diff_k
             )
+            if kb_freq <= 0 and is_nonword and is_ortho:
+                adj_kb = max(
+                    index.dict_freq.get(f"{prev_w} {w}", 0) if prev_w else 0,
+                    index.dict_freq.get(f"{w} {next_w}", 0) if next_w else 0,
+                )
+                if adj_kb >= index.strong_kb_freq:
+                    kb_freq, kb_diff = adj_kb, 0
             if kb_freq <= 0 and (not is_nonword or not both):
+                continue
+            if n == 2 and not is_nonword and kb_diff > 0:
                 continue
 
             phrase_str = " ".join(fixed_words)

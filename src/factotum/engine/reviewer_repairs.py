@@ -1,6 +1,7 @@
 from factotum.core.extension import (
     get_token_class,
     is_valid_vietnamese_syllable,
+    is_vn_orthographic_confusion,
     raw_token_similarity,
     remove_accents,
     token_similarity,
@@ -252,8 +253,8 @@ def _review_acronym_edits(
                 eff_freq = max(block_freq, s_freq if anchored_dim else 0)
                 strong_kb = 1 if eff_freq >= med_kb_freq else 0
                 return (
-                    strong_kb,
                     anchored_dim,
+                    strong_kb,
                     -both_broken,
                     s_cross,
                     -tb,
@@ -343,6 +344,12 @@ def _review_single_edits(
                 continue
             cl = fwd_prob.get(left_w, {}).get(cand, 0.0) if left_w else 1.0
             cr = fwd_prob.get(cand, {}).get(right_w, 0.0) if right_w else 1.0
+            if left_w and cl == 0.0 and right_w and cr > 0.0 and index.dict_freq.get(f"{cand} {right_w}", 0) == 0:
+                f_cand = index.dict_freq.get(cand, 0)
+                if f_cand > 0:
+                    sum_bl = sum(index.dict_freq.get(f"{u} {cand}", 0) for u in index._bound_left_nbrs.get(cand, ()))
+                    if sum_bl > f_cand - sum_bl:
+                        cr = 0.0
             cand_broken = (1 if (left_w and cl == 0.0) else 0) + (1 if (right_w and cr == 0.0) else 0)
             if cand_broken > cur_broken:
                 continue
@@ -355,6 +362,20 @@ def _review_single_edits(
 
             # Ưu tiên sửa cạnh đứt trước, sau đó nâng cấp ngữ cảnh KB quanh vị trí đang xét
             if edge_broken and cand_broken < cur_broken:
+                if (
+                    right_w
+                    and i + 2 < n
+                    and index.has_kb_3gram(cur, right_w, words[i + 2])
+                    and not index.has_kb_3gram(cand, right_w, words[i + 2])
+                ):
+                    continue
+                if (
+                    left_w
+                    and i >= 2
+                    and index.has_kb_3gram(words[i - 2], left_w, cur)
+                    and not index.has_kb_3gram(words[i - 2], left_w, cand)
+                ):
+                    continue
                 cand_adj_kb_freq = max(
                     index.dict_freq.get(f"{left_w} {cand}", 0) if left_w else 0,
                     index.dict_freq.get(f"{cand} {right_w}", 0) if right_w else 0,
@@ -437,12 +458,18 @@ def _review_single_edits(
                     if not index.within_distortion_bound(ua_orig, ua_cand, sim, is_known_anchor=is_valid_ua):
                         continue
                     if is_valid_ua:
+                        if (
+                            not (left_w and right_w)
+                            and ua_cand != ua_orig
+                            and not index.is_subsequence_expansion(ua_orig, ua_cand)
+                            and not is_vn_orthographic_confusion(ua_orig, ua_cand)
+                        ):
+                            continue
                         cl = fwd_prob.get(left_w, {}).get(cand, 0.0) if left_w else 1.0
                         cr = fwd_prob.get(cand, {}).get(right_w, 0.0) if right_w else 1.0
                         both_ok = (not left_w or cl > 0.0) and (not right_w or cr > 0.0)
                         ind_clause_ok = (
-                            not both_ok
-                            and cur_adj_kb_freq == 0
+                            cur_adj_kb_freq == 0
                             and left_w
                             and cl > 0.0
                             and i >= 2
@@ -491,7 +518,11 @@ def _review_single_edits(
 
             if not best_f and cur_broken == 2 and left_w and right_w and cur_adj_kb_freq == 0:
                 # Khôi phục viết tắt nội bộ (vd: 'ko' -> 'không', kể cả khi không nằm trong ua_map) khi đứt cả 2 cạnh:
-                # chỉ dựa trên độ biến dạng thực (< 100%, bảo toàn thứ tự ký tự) và xác suất chuyển tiếp 2 đầu > 0.
+                # chỉ dựa trên độ biến dạng thực (< 100%, bảo toàn thứ tự ký tự) và xác suất chuyển tiếp 2 đầu > 0;
+                # nếu token gốc vốn đã là âm tiết có từ thật khớp nguyên khung không dấu trong KB thì bắt buộc giữ cận biến dạng neo.
+                has_exact_vocab_syll = is_valid_ua and bool(
+                    cands and any(remove_accents(w) == ua_orig for w in cands)
+                )
                 left_nbrs_2 = index.fwd_graph.get(left_w, {})
                 right_nbrs_2 = index.rev_graph.get(right_w, {})
                 both_nbrs = set(left_nbrs_2) & set(right_nbrs_2)
@@ -503,6 +534,10 @@ def _review_single_edits(
                         continue
                     ua_cand = remove_accents(cand)
                     if not index.is_subsequence_expansion(ua_orig, ua_cand):
+                        continue
+                    if has_exact_vocab_syll and not index.within_distortion_bound(
+                        ua_orig, ua_cand, token_similarity(ua_orig, ua_cand), is_known_anchor=True
+                    ):
                         continue
                     raw_sim = raw_token_similarity(ua_orig, ua_cand)
                     if raw_sim <= 0.0:
@@ -586,7 +621,7 @@ def _try_bridge_broken_edge_by_overlapping_kb(
     if n < 3 or match.missing_count > 0:
         return None
     fwd = index.fwd_graph
-    broken_gaps = [i for i in range(1, n) if fwd.get(words[i - 1], {}).get(words[i], 0) == 0]
+    broken_gaps = [i for i in range(1, n) if index.is_bridgeable_gap(words[i - 1], words[i])]
     if len(broken_gaps) != 1:
         return None
     gap_i = broken_gaps[0]

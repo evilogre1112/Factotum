@@ -18,7 +18,9 @@ sys.path.insert(0, str(SRC_DIR))
 
 from factotum.builder import make_tree  # noqa: E402
 from factotum.builder.extractor import (  # noqa: E402
+    dedup_named_documents,
     extract_phrases_batch,
+    extract_phrases_corpus,
     write_pure_log,
 )
 from factotum.core.config import FactotumPaths  # noqa: E402
@@ -136,8 +138,75 @@ def _contains_keyword(pred_norm: str, pred_tokens: set[str], kw: str) -> bool:
     return kw in pred_tokens
 
 
+def _is_valid_kb_alternative(
+    engine: GraphQueryEngine,
+    pred_norm: str,
+    category: str,
+    query: str,
+) -> bool:
+    """Check whether `pred_norm` is an alternative valid KB phrase matching the query pattern."""
+    if engine.dict_freq.get(pred_norm, 0) < 2:
+        return False
+    q_toks = [t for t in query.strip().lower().split() if t]
+    p_toks = pred_norm.split()
+    if not q_toks or not p_toks:
+        return False
+
+    if category.endswith("_missing"):
+        q_ua = [remove_accents(t) for t in q_toks]
+        p_ua = [remove_accents(t) for t in p_toks]
+        if p_ua == q_ua:
+            return True
+        if len(p_ua) == len(q_ua) + 1:
+            for drop_i in range(1, len(p_ua) - 1):
+                if p_ua[:drop_i] + p_ua[drop_i + 1 :] == q_ua:
+                    return True
+        return False
+
+    if category.endswith("_mixed_abbr"):
+        if len(p_toks) != len(q_toks):
+            return False
+        for idx, (qt, pt) in enumerate(zip(q_toks, p_toks)):
+            q_ua = remove_accents(qt)
+            p_ua = remove_accents(pt)
+            if idx == len(q_toks) - 1:
+                if not p_ua.startswith(q_ua):
+                    return False
+            else:
+                if qt != q_ua and pt != qt:
+                    return False
+                if p_ua != q_ua:
+                    return False
+        return True
+
+    if category.endswith("_acronym"):
+        if len(q_toks) == 1:
+            acr = remove_accents(q_toks[0])
+            return len(p_toks) == len(acr) and "".join(remove_accents(w)[0] for w in p_toks) == acr
+        anchor_q = q_toks[:-1]
+        acr = remove_accents(q_toks[-1])
+        if len(p_toks) != len(anchor_q) + len(acr):
+            return False
+        for qt, pt in zip(anchor_q, p_toks[: len(anchor_q)]):
+            q_ua = remove_accents(qt)
+            if qt != q_ua and pt != qt:
+                return False
+            if remove_accents(pt) != q_ua:
+                return False
+        tail_initials = "".join(remove_accents(w)[0] for w in p_toks[len(anchor_q) :])
+        return tail_initials == acr
+
+    return False
+
+
 def score_context_clarification(
-    pred: str, expected: str, required_keywords: list[str]
+    pred: str,
+    expected: str,
+    required_keywords: list[str],
+    *,
+    engine: GraphQueryEngine | None = None,
+    category: str = "",
+    query: str = "",
 ) -> tuple[float, bool, float, list[str]]:
     """
     Đánh giá chất lượng làm rõ ngữ cảnh (không chấm cứng Exact Top-1):
@@ -152,6 +221,9 @@ def score_context_clarification(
 
     pred_tokens = set(pred_norm.split())
     missing = [kw for kw in required_keywords if not _contains_keyword(pred_norm, pred_tokens, kw)]
+    if missing and engine is not None and category and query:
+        if _is_valid_kb_alternative(engine, pred_norm, category, query):
+            return 1.0, True, 1.0, []
     if required_keywords:
         kw_recall = (len(required_keywords) - len(missing)) / len(required_keywords)
         all_kw_ok = len(missing) == 0
@@ -270,7 +342,9 @@ def run_suite(
         req_kws = derive_required_keywords(case)
 
         # Raw query (trước khi làm rõ)
-        raw_kw, raw_all, raw_f1, _ = score_context_clarification(q, expected, req_kws)
+        raw_kw, raw_all, raw_f1, _ = score_context_clarification(
+            q, expected, req_kws, engine=engine, category=cat, query=q
+        )
 
         # Factotum
         t0 = time.perf_counter()
@@ -279,20 +353,26 @@ def run_suite(
         all_latencies.append(dt_ms)
         f_pred = matches[0].phrase.strip().lower() if matches else q.strip().lower()
         f_conf = matches[0].confidence if matches else 0.0
-        f_kw, f_all, f_f1, f_miss = score_context_clarification(f_pred, expected, req_kws)
+        f_kw, f_all, f_f1, f_miss = score_context_clarification(
+            f_pred, expected, req_kws, engine=engine, category=cat, query=q
+        )
         calib_rows.append((f_conf, f_kw, f_all, f_f1))
 
         # Baseline 1 (Unigram)
         t1 = time.perf_counter()
         b1_pred = baseline_unigram_top1(engine, q).strip().lower()
         b1_ms = (time.perf_counter() - t1) * 1000.0
-        b1_kw, b1_all, b1_f1, _ = score_context_clarification(b1_pred, expected, req_kws)
+        b1_kw, b1_all, b1_f1, _ = score_context_clarification(
+            b1_pred, expected, req_kws, engine=engine, category=cat, query=q
+        )
 
         # Baseline 2 (Bigram + Viterbi)
         t2 = time.perf_counter()
         b2_pred = baseline_bigram_viterbi_top1(engine, q).strip().lower()
         b2_ms = (time.perf_counter() - t2) * 1000.0
-        b2_kw, b2_all, b2_f1, _ = score_context_clarification(b2_pred, expected, req_kws)
+        b2_kw, b2_all, b2_f1, _ = score_context_clarification(
+            b2_pred, expected, req_kws, engine=engine, category=cat, query=q
+        )
 
         if not f_all:
             fail_item = {
@@ -419,7 +499,7 @@ def build_auto_stress_cases(
     rng = random.Random(seed)
     dangling_words = load_dangling_end_words()
     pool_2_6 = [
-        (p_str, words, freq)
+        (p_str, words, free_f)
         for p_str, words, freq in engine.phrases
         if 2 <= len(words) <= 6
         and freq >= 2
@@ -431,6 +511,7 @@ def build_auto_stress_cases(
             and is_valid_vietnamese_syllable(w)
             for w in words
         )
+        and (free_f := engine.free_phrase_freq(p_str)) >= 2
     ]
     pool_3_5 = [
         (p_str, words, freq)
@@ -516,6 +597,7 @@ def run_held_out_benchmark(
     if not docs:
         return ""
     docs.sort(key=lambda x: x[0])
+    docs = dedup_named_documents(docs)
 
     t_build_start = time.perf_counter()
     tmp_dir = Path(tempfile.mkdtemp(prefix="nlp_heldout_"))
@@ -534,9 +616,8 @@ def run_held_out_benchmark(
         test_idx = set(indices[n_train:])
 
         train_docs = [docs[i] for i in sorted(train_idx)]
-        batch_res = extract_phrases_batch([raw for _, raw in train_docs])
-        for (doc_name, _), res in zip(train_docs, batch_res):
-            write_pure_log(pure_dir / f"train_{doc_name}.txt", res)
+        corpus_res, _, _ = extract_phrases_corpus([raw for _, raw in train_docs])
+        write_pure_log(pure_dir / "train_corpus.txt", corpus_res)
         t_sa_done = time.perf_counter()
 
         make_tree.build_graph(

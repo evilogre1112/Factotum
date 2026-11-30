@@ -1,0 +1,79 @@
+Thời gian nạp RAM: 0.399 s | Cụm: 122,812 | Từ đơn: 3,158 | Khóa: 1,674
+
+
+==================== 1. DOCUMENT-LEVEL HELD-OUT (125 TRAIN DOCS / 32 UNSEEN DOCS - 10,000 CÂU)
+[Build Train: SA/LCP=10.34s | Tổng Build=16.03s | KB Train=102,140 cụm] ====================
+Thước đo: KW-Rec (phủ từ khóa bắt buộc) / All-KW (đủ 100% từ khóa) / Ctx-F1 (độ sát ngữ cảnh)
+Nhóm test                | Số câu |   Raw (KW/All/F1)   |   Base-1g (KW/All/F1, ms)    |   Base-2g (KW/All/F1, ms)    |   Factotum (KW/All/F1, ms)  
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+heldout_acronym          |  2,000 |  31.8/  0.1/ 39.3%  |  40.4/  1.4/ 42.5% (0.03ms)  |  70.4/ 43.7/ 71.9% (1.39ms)  |  90.0/ 82.5/ 90.3% (5.30ms) 
+heldout_missing          |  2,000 |   6.1/  0.0/  6.6%  |  64.7/ 12.2/ 71.8% (0.02ms)  |  74.3/ 19.1/ 81.9% (0.03ms)  |  92.8/ 79.9/ 94.5% (4.08ms) 
+heldout_mixed_abbr       |  2,000 |  41.6/  0.0/ 41.1%  |  64.2/ 23.4/ 66.9% (0.02ms)  |  93.5/ 83.8/ 94.2% (0.06ms)  |  98.4/ 96.0/ 98.4% (4.05ms) 
+heldout_unacc_in_kb      |  3,467 |   9.3/  0.7/  9.2%  |  80.1/ 59.4/ 80.8% (0.02ms)  |  99.5/ 99.1/ 99.5% (0.02ms)  |  99.9/ 99.7/ 99.9% (0.79ms) 
+heldout_unacc_novel      |    533 |   7.0/  0.0/  6.5%  |  69.0/ 34.0/ 70.1% (0.02ms)  |  90.1/ 78.4/ 90.5% (0.03ms)  |  90.9/ 79.2/ 90.8% (3.76ms) 
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+TỔNG CỘNG                | 10,000 |  19.5/  0.2/ 21.0%  |  65.3/ 29.8/ 68.0% (0.02ms)  |  87.0/ 67.9/ 88.9% (0.30ms)  |  95.7/ 90.5/ 96.1% (3.16ms) 
+Tăng KW-Rec so với Raw: +76.2% | Vượt Base-2g: +8.8% KW-Rec | Ctx-F1=96.1% | P50=2.05ms | P95=9.42ms | P99=17.34ms | 316 câu/s
+
+Confidence Calibration (theo độ làm rõ ngữ cảnh):
+  90-100%  | n=6,874 | conf= 98.1% | KW-Rec= 99.6% | All-KW= 99.1% | Ctx-F1= 99.7%
+  70-90%   | n=1,665 | conf= 78.4% | KW-Rec= 93.8% | All-KW= 86.1% | Ctx-F1= 94.3%
+  50-70%   | n=  687 | conf= 59.4% | KW-Rec= 88.6% | All-KW= 77.7% | Ctx-F1= 88.6%
+  30-50%   | n=  389 | conf= 44.0% | KW-Rec= 74.8% | All-KW= 42.2% | Ctx-F1= 77.2%
+  <30%     | n=  385 | conf=  9.6% | KW-Rec= 68.5% | All-KW= 26.8% | Ctx-F1= 72.9%
+
+Mẫu câu còn thiếu từ khóa bắt buộc (hiển thị 10/952, chi tiết tại failures.csv):
+  - [heldout_acronym] 'làm việc cph' -> 'làm việc cho phù hợp' | Thiếu: [phiên | họp] (KW=50%, F1=50%)
+  - [heldout_acronym] 'gây cản tgtd' -> 'gây cản thời gian thẩm định' | Thiếu: [trở | giao | thông | đường] (KW=33%, F1=33%)
+  - [heldout_unacc_novel] 'phao hoa va thuoc' -> 'phao hóa và thuốc' | Thiếu: [pháo | hoa] (KW=33%, F1=33%)
+  - [heldout_missing] 'nguoi nao dung' -> 'người nào dụng' | Thiếu: [lợi] (KW=67%, F1=80%)
+  - [heldout_mixed_abbr] 'tổn thuong co t' -> 'tổn thường có thể' | Thiếu: [thương | cơ] (KW=50%, F1=57%)
+  - [heldout_unacc_novel] 'ban trai' -> 'bản trái' | Thiếu: [bán] (KW=50%, F1=50%)
+  - [heldout_mixed_abbr] 'tỷ le ton thuong co t' -> 'tỷ lệ tổn thương có thể' | Thiếu: [cơ] (KW=83%, F1=91%)
+  - [heldout_missing] 'thao luan dinh' -> 'thảo luận định' | Thiếu: [quyết] (KW=75%, F1=86%)
+  - [heldout_acronym] 'sáu tháng dnn' -> 'sáu tháng do nhà nước' | Thiếu: [năm] (KW=67%, F1=50%)
+  - [heldout_missing] 'nam muoi nam' -> 'năm mươi năm' | Thiếu: [mười] (KW=50%, F1=67%)
+
+
+==================== 2. BỘ TEST LÀM RÕ NGỮ CẢNH & TỪ KHÓA BẮT BUỘC (context_cases.json) ====================
+Thước đo: KW-Rec (phủ từ khóa bắt buộc) / All-KW (đủ 100% từ khóa) / Ctx-F1 (độ sát ngữ cảnh)
+Nhóm test                | Số câu |   Raw (KW/All/F1)   |   Base-1g (KW/All/F1, ms)    |   Base-2g (KW/All/F1, ms)    |   Factotum (KW/All/F1, ms)  
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+canonical_acronym        |     11 |   0.0/  0.0/  0.0%  |   0.0/  0.0/  6.8% (0.03ms)  |  54.5/ 54.5/ 70.5% (1.72ms)  | 100.0/100.0/100.0% (0.10ms) 
+context_disambiguation   |     10 |  51.7/ 10.0/ 75.7%  |  43.3/ 20.0/ 75.9% (0.03ms)  |  80.0/ 60.0/ 94.9% (0.33ms)  | 100.0/100.0/100.0% (17.80ms)
+contextual_acronym       |      5 |  13.3/  0.0/ 13.3%  |  33.3/  0.0/ 48.4% (0.04ms)  |  66.7/  0.0/ 72.9% (1.30ms)  | 100.0/100.0/100.0% (5.73ms) 
+missing_word_enrichment  |      5 |  10.0/  0.0/ 22.3%  |  20.0/  0.0/ 67.7% (0.01ms)  |  20.0/  0.0/ 76.5% (0.01ms)  | 100.0/100.0/100.0% (2.52ms) 
+multi_entity_context     |     10 |  15.0/  0.0/ 54.4%  |  15.0/  0.0/ 48.0% (0.07ms)  |  63.3/ 30.0/ 82.4% (3.08ms)  | 100.0/100.0/100.0% (28.62ms)
+repaired_clean_phrases   |     10 |   0.0/  0.0/  9.5%  |  53.3/ 20.0/ 74.6% (0.03ms)  | 100.0/100.0/100.0% (0.04ms)  | 100.0/100.0/100.0% (11.19ms)
+typo_and_user_query      |     13 |  55.1/ 38.5/ 72.0%  |  61.5/ 30.8/ 78.7% (0.03ms)  |  80.8/ 61.5/ 86.1% (0.24ms)  |  96.2/ 92.3/100.0% (8.84ms) 
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+TỔNG CỘNG                |     64 |  23.4/  9.4/ 39.2%  |  34.1/ 12.5/ 57.2% (0.03ms)  |  70.6/ 51.6/ 84.6% (0.99ms)  |  99.2/ 98.4/100.0% (11.46ms)
+Tăng KW-Rec so với Raw: +75.8% | Vượt Base-2g: +28.6% KW-Rec | Ctx-F1=100.0% | P50=5.64ms | P95=46.48ms | P99=69.99ms | 87 câu/s
+
+Mẫu câu còn thiếu từ khóa bắt buộc (hiển thị 1/1, chi tiết tại failures.csv):
+  - [typo_and_user_query] 'chạy xe vượt đèn đỏ bị phạt bao nhiêu tiền' -> 'chạy xe vượt đèn đỏ bị phạt bao nhiêu tiền' | Thiếu: [phạt tiền] (KW=50%, F1=100%)
+
+
+==================== 3. STRESS TEST LÀM RÕ NGỮ CẢNH (10,000 CÂU) ====================
+Thước đo: KW-Rec (phủ từ khóa bắt buộc) / All-KW (đủ 100% từ khóa) / Ctx-F1 (độ sát ngữ cảnh)
+Nhóm test                | Số câu |   Raw (KW/All/F1)   |   Base-1g (KW/All/F1, ms)    |   Base-2g (KW/All/F1, ms)    |   Factotum (KW/All/F1, ms)  
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+auto_acronym             |  1,500 |  30.6/  0.1/ 38.1%  |  39.1/  1.7/ 41.5% (0.03ms)  |  76.8/ 54.8/ 78.1% (1.47ms)  |  99.9/ 99.8/ 99.9% (6.08ms) 
+auto_missing             |  1,500 |   7.5/  0.0/  8.1%  |  64.6/ 11.6/ 72.2% (0.02ms)  |  74.7/ 19.0/ 82.3% (0.03ms)  |  99.3/ 97.9/ 99.5% (4.63ms) 
+auto_mixed_abbr          |  2,000 |  31.0/  0.2/ 29.9%  |  65.7/ 14.8/ 68.5% (0.02ms)  |  93.7/ 81.5/ 94.4% (0.09ms)  | 100.0/100.0/100.0% (5.20ms) 
+auto_unaccented          |  5,000 |   9.6/  0.4/  9.5%  |  78.3/ 53.2/ 79.2% (0.02ms)  |  99.3/ 98.6/ 99.4% (0.04ms)  |  99.8/ 99.6/ 99.8% (0.76ms) 
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+TỔNG CỘNG                | 10,000 |  16.7/  0.3/ 17.6%  |  67.8/ 31.6/ 70.4% (0.02ms)  |  91.1/ 76.7/ 92.6% (0.26ms)  |  99.8/ 99.4/ 99.8% (3.03ms) 
+Tăng KW-Rec so với Raw: +83.0% | Vượt Base-2g: +8.6% KW-Rec | Ctx-F1=99.8% | P50=1.51ms | P95=9.83ms | P99=19.64ms | 330 câu/s
+
+Mẫu câu còn thiếu từ khóa bắt buộc (hiển thị 10/57, chi tiết tại failures.csv):
+  - [auto_acronym] 'cơ quan tha' -> 'cơ quan thẩm' | Thiếu: [thi | hành | án] (KW=40%, F1=50%)
+  - [auto_acronym] 'phải nap' -> 'phải nộp' | Thiếu: [án | phí] (KW=33%, F1=50%)
+  - [auto_missing] 'thuc hop dong' -> 'thức hợp đồng' | Thiếu: [thực | hiện] (KW=50%, F1=57%)
+  - [auto_unaccented] 'pham khac' -> 'phẩm khác' | Thiếu: [phạm] (KW=50%, F1=50%)
+  - [auto_missing] 'bang chi tiet' -> 'bảng chi tiết' | Thiếu: [giá] (KW=75%, F1=86%)
+  - [auto_unaccented] 'thanh nien' -> 'thành niên' | Thiếu: [thanh] (KW=50%, F1=50%)
+  - [auto_unaccented] 'co the' -> 'có thể' | Thiếu: [cơ] (KW=50%, F1=67%)
+  - [auto_missing] 'co quan ly duong' -> 'có quyền quản lý đường' | Thiếu: [cơ | quan] (KW=60%, F1=67%)
+  - [auto_unaccented] 'nhan su' -> 'nhân sự' | Thiếu: [nhận] (KW=50%, F1=50%)
+  - [auto_missing] 'uy ban nhan cap' -> 'ủy ban nhân cấp' | Thiếu: [dân] (KW=80%, F1=89%)

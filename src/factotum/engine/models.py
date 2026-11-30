@@ -20,6 +20,7 @@ MAX_SUPERSTRING_DIFF_K = 3    # Độ lệch tối đa khi tìm cụm con nằm 
 MAX_MISSING_GAP = 1           # Cho phép phát hiện thiếu tối đa 1 từ đệm giữa 2 token
 MAX_CONTEXT_WINDOW = 4        # Số từ ngữ cảnh chuẩn tối đa xét ở mỗi bên trái/phải
 MAX_CTX_CANDIDATES = 12       # Số ứng viên F tối đa đưa vào chấm ngữ cảnh 2 đầu
+CTX_TIER_GRAPH_EDGE = 4       # Mã hạng ngữ cảnh nối liền mạch qua cạnh đồ thị 1-gram
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,8 @@ class QueryMatch:
     markov_log_prob: float | None = None  # Tổng log-xác suất tự nhiên ln P(w1 -> ... -> wn) (chống tràn về 0 trên câu dài)
     confidence: float = 0.0    # Độ tin cậy tổng hợp [0.0 .. 1.0]
     is_fallback: bool = False  # True: câu bị cụt lủn / không đoán được nên trả lại nguyên văn câu gốc
+    free_freq: int = -1        # Tần suất đứng độc lập bảo toàn ranh giới hai đầu (khi khớp chính xác KB)
+    is_chopped: bool = False   # True: cụm con cắt ngang từ ghép ngoại biên mạnh hơn liên kết nội biên
     edits: list[EditSpan] = field(default_factory=list)  # Danh sách các đoạn Worker đã sửa/bung gửi sang Reviewer
 
 
@@ -75,9 +78,11 @@ def evidence_tier(m: QueryMatch) -> int:
         return 5
     if m.missing_count == 0:
         if m.superstring_diff == 0:
-            return 0
+            return 1 if m.is_chopped else 0
+        if m.is_chopped:
+            return 3
         return 1 if m.freq >= 10 else 3
-    return 2 if (m.missing_count == 1 and m.superstring_diff == 0) else 4
+    return 2 if (m.missing_count == 1 and m.superstring_diff == 0 and not m.is_chopped) else 4
 
 
 def compute_confidence(m: QueryMatch) -> float:
@@ -112,11 +117,12 @@ def compute_confidence(m: QueryMatch) -> float:
     return min(0.84, 0.35 + 0.55 * (step_prob ** 0.25))
 
 
-def rank_key(m: QueryMatch) -> tuple[int, int, int, int, float]:
+def rank_key(m: QueryMatch) -> tuple[int, int, int, int, int, float]:
     """Khóa xếp hạng thống nhất cho ứng viên trong pha tìm kiếm (Hạng 0 -> Hạng 6)."""
     tier = evidence_tier(m)
     diff_rank = m.superstring_diff if m.superstring_diff >= 0 else 999
-    return (tier, m.missing_count, diff_rank, -m.freq, -effective_log_prob(m))
+    eff_f = m.free_freq if (m.superstring_diff == 0 and m.missing_count == 0 and m.free_freq >= 0) else m.freq
+    return (tier, m.missing_count, diff_rank, -eff_f, -m.freq, -effective_log_prob(m))
 
 
 def finalize_matches(

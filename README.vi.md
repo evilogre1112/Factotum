@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/thư%20viện%20ngoài-0-2EA043" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/chạy%20cục%20bộ-không%20cần%20GPU-orange" alt="Offline No GPU" />
-  <img src="https://img.shields.io/badge/release-v1.1.3-blue" alt="Release v1.1.3" />
+  <img src="https://img.shields.io/badge/release-v1.2.0-blue" alt="Release v1.2.0" />
   <img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="MIT License" />
 </p>
 
@@ -58,15 +58,15 @@ Hằng ngày người dùng thường gõ tắt (`tngt`, `atgt`, `csgt`, `xpvphc
 
 ---
 
-## Kết quả Benchmark nổi bật (v1.1.3)
+## Kết quả Benchmark nổi bật (v1.2.0)
 
-Đánh giá trên **20.064 câu kiểm thử** ([report_10000_20261128_222828.txt](benchmark/report_10000_20261128_222828.txt)):
+Đánh giá trên **20.064 câu kiểm thử** ([report_10000_20261130_185828.txt](benchmark/report_10000_20261130_185828.txt)) — thời gian nạp mô hình **`0,40 giây`** (122.812 cụm):
 
-| Bộ kiểm thử | Quy mô | Câu gốc (`KW-Rec`) | Base-2g (`KW-Rec`) | **Factotum v1.1.3 (`KW-Rec` / `All-KW` / `Ctx-F1`)** | Trung vị / TB tốc độ |
+| Bộ kiểm thử | Quy mô | Câu gốc (`KW-Rec`) | Base-2g (`KW-Rec`) | **Factotum v1.2.0 (`KW-Rec` / `All-KW` / `Ctx-F1`)** | Trung vị / TB tốc độ |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Văn bản chưa từng học (Held-out)** | 10.000 câu | 19,5% | 87,3% | **95,8% / 91,0% / 96,2%** | `1,85 ms` / `2,67 ms` |
-| **64 ca thực tế có từ khóa bắt buộc** | 64 câu | 23,4% | 64,3% | **98,4% / 96,9% / 99,7%** | `6,67 ms` / `10,14 ms` |
-| **Kiểm thử tải trên thuật ngữ đã học** | 10.000 câu | 16,9% | 91,1% | **99,1% / 97,6% / 99,2%** | `1,55 ms` / `2,52 ms` |
+| **Văn bản chưa từng học (Held-out)** | 10.000 câu | 19,5% | 87,0% | **95,7% / 90,5% / 96,1%** | `2,05 ms` / `3,16 ms` |
+| **64 ca thực tế có từ khóa bắt buộc** | 64 câu | 23,4% | 70,6% | **99,2% / 98,4% / 100,0%** | `5,64 ms` / `11,46 ms` |
+| **Kiểm thử tải trên thuật ngữ đã học** | 10.000 câu | 16,7% | 91,1% | **99,8% / 99,4% / 99,8%** | `1,51 ms` / `3,03 ms` |
 
 ![Lịch sử cải tiến Factotum qua các phiên bản](docs/images/version_progress.png)
 

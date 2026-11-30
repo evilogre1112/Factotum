@@ -2,6 +2,25 @@
 
 Định dạng theo [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/), đánh số phiên bản theo [SemVer](https://semver.org/lang/vi/).
 
+## [1.2.0] - 2026-11-30
+
+Nâng cao độ chính xác khôi phục câu dài không dấu, xử lý tốt hơn văn bản nhiều mệnh đề có dấu câu và rút ngắn thời gian nạp mô hình hơn 3×.
+
+### Cải tiến chính
+
+- **Giải mã toàn cục trên mệnh đề không dấu:** Tối ưu đồng thời cả mệnh đề thay vì khóa từng cụm rời rạc, giúp câu dài không dấu giữ đúng nghĩa mạch lạc và hạn chế lỗi ngắt cụm cụt đầu/cụt đuôi.
+- **Tôn trọng ranh giới dấu câu và ký hiệu:** Tách xử lý theo mệnh đề (`,`, `.`, `;`, `:`, `?`, `!`, xuống dòng) và ký hiệu liệt kê (`a)`, `b)`, `1)`), đồng thời giữ nguyên số thập phân (`0.4`, `0,5`), ngày tháng (`01.11.2024`), giờ (`08:30`) và tên miền (`chinhphu.vn`).
+- **Chèn từ thiếu an toàn hơn:** Bảo toàn ranh giới các từ ghép đã hoàn chỉnh ở hai phía và tránh lặp âm tiết thừa khi khôi phục từ bị rơi.
+- **Tăng tốc nạp mô hình 3,3×:** Giảm thời gian nạp RAM từ `1,30 s` xuống còn **`0,40 s`** cho kho tri thức hơn 122.000 cụm mà vẫn giữ nguyên độ chính xác.
+
+### Kết quả Benchmark (20.064 câu)
+
+- **Nạp RAM:** **`0,40 s`** (`122.812` cụm).
+- **Held-out 10.000 câu:** **`95,7%` KW-Rec / `90,5%` All-KW / `96,1%` Ctx-F1**.
+- **64 ca thực tế:** **`99,2%` KW-Rec / `98,4%` All-KW / `100,0%` Ctx-F1** (`63/64` câu đạt 100%).
+- **Stress Test 10.000 câu:** **`99,8%` KW-Rec / `99,4%` All-KW / `99,8%` Ctx-F1**.
+- **Tổng số câu thiếu từ khóa / 20.064 câu:** **`1.010`** (giảm **71,6%** so với v1.0.0).
+
 ## [1.1.3] - 2026-11-28
 
 Nâng cao độ chính xác cục bộ khi làm rõ văn bản dài gõ tắt tự nhiên (`ko`, `dc`, `ng`...).

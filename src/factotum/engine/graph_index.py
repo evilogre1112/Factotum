@@ -16,14 +16,15 @@ from factotum.core.extension import (
 )
 from factotum.engine import graph_io
 from factotum.engine.graph_io import FTM_MAGIC
-from factotum.engine.mdis import MDISStore
 from factotum.engine.models import (
     DATA_PATH,
     KB_PATH,
+    MAX_CANDIDATES_PER_KEY,
     MAX_SUPERSTRING_DIFF_K,
     UNACCENTED_MAP_PATH,
     QueryMatch,
     compute_confidence,
+    rank_key,
 )
 
 
@@ -34,6 +35,8 @@ class GraphIndex:
     def _reset_state(self) -> None:
         self.dict_freq: dict[str, int] = {}                                # Cụm KB -> tần suất xuất hiện
         self.word_freq: dict[str, int] = defaultdict(int)                  # Từ đơn -> tần suất lớn nhất trong các cụm chứa nó
+        self.indep_freq: dict[str, int] = {}                               # Từ đơn -> tần suất đứng độc lập ngoài cụm cố định
+        self._word_bound_max: dict[str, int] = defaultdict(int)            # Từ đơn -> tần suất cụm đa từ lớn nhất chứa nó
         self.real_vocab: set[str] = set()                                  # Tập từ đơn có thật trong KB
         self.phrases: list[tuple[str, tuple[str, ...], int]] = []          # (chuỗi cụm, tuple từ interned, tần suất)
         self.word_to_phrases: dict[str, set[int]] = defaultdict(set)       # Từ đơn -> tập ID cụm chứa từ đó
@@ -54,8 +57,11 @@ class GraphIndex:
         self._max_key_len_cache: tuple[int, int] = (0, 7)
         self._mdis_phrase_score_cache: dict[tuple[str, int], tuple[int, int, str]] = {}
         self._kb_3gram_cache: dict[tuple[str, str, str], bool] = {}
-        self.mdis: MDISStore = MDISStore()
-        self._mdis_ready: bool = False
+        self._out_weight_cache: dict[str, int] = {}
+        self._free_phrase_cache: dict[str, int] = {}
+        self._bound_left_nbrs: dict[str, tuple[str, ...]] = {}
+        self._bound_right_nbrs: dict[str, tuple[str, ...]] = {}
+        self._bound_pairs: set[tuple[str, str]] = set()
 
     @property
     def max_vocab_word_len(self) -> int:
@@ -79,16 +85,33 @@ class GraphIndex:
         """Ngưỡng tần suất cụm KB trung bình theo quy mô kho."""
         return max(1, self.strong_kb_freq // 2)
 
+    def edge_prob(self, u: str, v: str) -> float | None:
+        """Lấy xác suất chuyển tiếp P(v | u), hỗ trợ cả nhãn lớp hình thái (<num>, <code>, <date>, <roman>)."""
+        nbrs = self.fwd_prob.get(u)
+        if nbrs is not None:
+            p = nbrs.get(v)
+            if p is not None:
+                return p
+        if v.startswith("<"):
+            g_nbrs = self.fwd_graph.get(u)
+            if g_nbrs:
+                w_cls = g_nbrs.get(v, 0)
+                if w_cls > 0:
+                    tot = self._out_weight_cache.get(u)
+                    if tot is None:
+                        tot = sum(w for k, w in g_nbrs.items() if not k.startswith("<"))
+                        self._out_weight_cache[u] = tot
+                    return w_cls / (tot + w_cls)
+        return None
+
     def markov_log_prob(self, words: list[str]) -> float:
         """Tính tổng log-xác suất tự nhiên chuỗi Markov bậc 1 trên danh sách từ `words` (không bị tràn về 0)."""
         if not words:
             return float("-inf")
-        log_p = math.log(max(self.dict_freq.get(words[0], 1), 1) / 100000.0)
-        fwd_prob = self.fwd_prob
+        log_p = math.log(max(self.indep_freq.get(words[0], 0) or self.dict_freq.get(words[0], 1), 1) / 100000.0)
         log_backoff = math.log(1e-6)
         for i in range(len(words) - 1):
-            nbrs = fwd_prob.get(words[i])
-            p = nbrs.get(words[i + 1]) if nbrs else None
+            p = self.edge_prob(words[i], words[i + 1])
             log_p += math.log(p) if (p is not None and p > 0.0) else log_backoff
         return log_p
 
@@ -107,6 +130,29 @@ class GraphIndex:
         """Đếm số cạnh đứt (tần suất chuyển tiếp = 0) trên chuỗi `words`."""
         fwd = self.fwd_graph
         return sum(1 for i in range(len(words) - 1) if fwd.get(words[i], {}).get(words[i + 1], 0) == 0)
+
+    def is_bridgeable_gap(self, left_w: str, right_w: str) -> bool:
+        """
+        Kiểm tra biên `left_w -> right_w` bị đứt cạnh hoặc bị áp đảo xác suất bởi đường cầu 2 bước:
+        cạnh trực tiếp không thuộc cụm KB mạnh và tồn tại `mid_w` sao cho
+        P(mid_w | left_w) * P(right_w | mid_w) > P(right_w | left_w).
+        """
+        edge_f = self.fwd_graph.get(left_w, {}).get(right_w, 0)
+        if edge_f == 0:
+            return True
+        if edge_f >= self.medium_kb_freq:
+            return False
+        p_direct = self.fwd_prob.get(left_w, {}).get(right_w, 0.0)
+        fwd_p = self.fwd_prob
+        for mid_w, p1 in self.fwd_prob_top.get(left_w, ()):
+            if p1 <= p_direct:
+                break
+            if mid_w.startswith("<"):
+                continue
+            p2 = fwd_p.get(mid_w, {}).get(right_w, 0.0)
+            if p1 * p2 > p_direct:
+                return True
+        return False
 
     @staticmethod
     def within_distortion_bound(ua_a: str, ua_b: str, sim: float, *, is_known_anchor: bool) -> bool:
@@ -143,6 +189,54 @@ class GraphIndex:
         tones_b = sum(1 for ch in nfd_b if ch in _NFD_TONE_MARKS)
         return (round(c_nfd, 4), abs(tones_b - tones_a))
 
+    def preserves_neighbor_compounds(
+        self,
+        words: list[str],
+        gap_i: int,
+        *,
+        max_diff_k: int = MAX_SUPERSTRING_DIFF_K,
+    ) -> bool:
+        """
+        Kiểm tra việc chèn `words[gap_i]` không phá vỡ từ ghép/cụm KB đã hoàn chỉnh ở hai bên
+        (vd: 'bảo vệ' + 'sinh' -> 'bảo vệ sinh' không tồn tại; 'nội quy' + 'định' -> 'nội quy định' = 0)
+        và không lặp âm tiết liền kề nếu không phải cụm KB chính xác.
+        """
+        n_w = len(words)
+        if gap_i <= 0 or gap_i >= n_w - 1:
+            return False
+        left_w, mid_w, right_w = words[gap_i - 1], words[gap_i], words[gap_i + 1]
+        dict_freq = self.dict_freq
+        if (mid_w == left_w or mid_w == right_w) and dict_freq.get(f"{left_w} {mid_w} {right_w}", 0) == 0:
+            return False
+        ua_mid = remove_accents(mid_w)
+        if (ua_mid == remove_accents(left_w) and mid_w != left_w) or (
+            ua_mid == remove_accents(right_w) and mid_w != right_w
+        ):
+            return False
+        if gap_i >= 2:
+            prev2 = words[gap_i - 2]
+            f_left_pair = dict_freq.get(f"{prev2} {left_w}", 0)
+            if f_left_pair > 0 and (
+                gap_i < 3 or dict_freq.get(f"{words[gap_i - 3]} {prev2}", 0) < f_left_pair
+            ):
+                f_l3, d_l3, _ = self.lookup_real_phrase_score(
+                    [prev2, left_w, mid_w], max_diff_k=max_diff_k
+                )
+                if f_l3 == 0 or d_l3 < 0:
+                    return False
+        if gap_i + 2 < n_w:
+            next2 = words[gap_i + 2]
+            f_right_pair = dict_freq.get(f"{right_w} {next2}", 0)
+            if f_right_pair > 0 and (
+                gap_i + 3 >= n_w or dict_freq.get(f"{next2} {words[gap_i + 3]}", 0) < f_right_pair
+            ):
+                f_r3, d_r3, _ = self.lookup_real_phrase_score(
+                    [mid_w, right_w, next2], max_diff_k=max_diff_k
+                )
+                if f_r3 == 0 or d_r3 < 0:
+                    return False
+        return True
+
     def score_kb_bridge(
         self,
         words: list[str],
@@ -154,6 +248,8 @@ class GraphIndex:
         """Đánh giá cầu nối từ thiếu tại `gap_i` bằng phép giao bung u_R(X) ∩ u_L(Y) trên KB."""
         n_w = len(words)
         if gap_i <= 0 or gap_i >= n_w - 1:
+            return 0, None
+        if not self.preserves_neighbor_compounds(words, gap_i, max_diff_k=max_diff_k):
             return 0, None
         dict_freq = self.dict_freq
         strong_f = self.strong_kb_freq
@@ -278,7 +374,21 @@ class GraphIndex:
         self.col_id_to_initial.clear()
         self._mdis_phrase_score_cache.clear()
         self._kb_3gram_cache.clear()
-        self._mdis_ready = False
+        self._out_weight_cache.clear()
+        self._free_phrase_cache.clear()
+        bound_max = self._word_bound_max
+        bound_max.clear()
+        for _, p_words, p_freq in self.phrases:
+            if len(p_words) >= 2:
+                for w in p_words:
+                    if p_freq > bound_max[w]:
+                        bound_max[w] = p_freq
+        dict_freq = self.dict_freq
+        self.indep_freq = {
+            w: (max(1, dict_freq[w] - bound_max.get(w, 0)) if w in dict_freq and dict_freq[w] > 0 else 1)
+            for w in self.real_vocab
+        }
+        self._rebuild_bound_neighbor_maps()
         for key, candidates in self.unaccented_map.items():
             cid = id(candidates)
             self.col_id_to_set[cid] = set(candidates)
@@ -322,7 +432,6 @@ class GraphIndex:
     def load_standalone(self, model_path: str | Path, allow_pickle: bool = False) -> None:
         """Nạp mô hình từ file `.ftm` (JSON + zlib), hoặc `.pkl` khi bật `allow_pickle=True`."""
         graph_io.load_standalone(self, model_path, allow_pickle=allow_pickle)
-        self.ensure_mdis()
 
     def load(
         self,
@@ -343,7 +452,6 @@ class GraphIndex:
             use_cache=use_cache,
             cache_path=cache_path,
         )
-        self.ensure_mdis()
 
     def get_len_range_pids(self, min_len: int, max_len: int) -> set[int]:
         key = (min_len, max_len)
@@ -375,17 +483,24 @@ class GraphIndex:
                 if not p1 or not p2:
                     res = False
                 else:
-                    # Duyệt từ tập nhỏ nhất và thoát sớm ngay khi gặp PID chung đầu tiên (không cấp phát set trung gian)
+                    # Giao mức C trên tập nhỏ nhất trước để tránh vòng lặp generator Python
                     l0, l1, l2 = len(p0), len(p1), len(p2)
                     if l0 <= l1 and l0 <= l2:
-                        s_min, s_a, s_b = p0, p1, p2
+                        s_min, s_a, s_b = (p0, p1, p2) if l1 <= l2 else (p0, p2, p1)
                     elif l1 <= l0 and l1 <= l2:
-                        s_min, s_a, s_b = p1, p0, p2
+                        s_min, s_a, s_b = (p1, p0, p2) if l0 <= l2 else (p1, p2, p0)
                     else:
-                        s_min, s_a, s_b = p2, p0, p1
-                    res = any((pid in s_a and pid in s_b) for pid in s_min)
-        if len(self._kb_3gram_cache) >= 65536:
-            self._kb_3gram_cache.clear()
+                        s_min, s_a, s_b = (p2, p0, p1) if l0 <= l1 else (p2, p1, p0)
+                    if s_min.isdisjoint(s_a):
+                        res = False
+                    else:
+                        common = (s_min & s_a) & s_b
+                        if not common:
+                            res = False
+                        else:
+                            target = f" {a} {b} {c} "
+                            phrases = self.phrases
+                            res = any(target in f" {phrases[pid][0]} " for pid in common)
         self._kb_3gram_cache[key] = res
         return res
 
@@ -447,30 +562,10 @@ class GraphIndex:
         standalone_cands.sort(key=lambda x: -x[0])
         return [w for _, w in anchored_cands] + [w for _, w in standalone_cands]
 
-    def ensure_mdis(self) -> MDISStore:
-        """Dựng lười cấu trúc vật lý MDIS (`entities`, `dims +/-`, `events` đối ứng, tọa độ 64-bit) từ `self.phrases`."""
-        if not self._mdis_ready:
-            self.mdis.build_from_phrases(self.phrases)
-            self._mdis_ready = True
-        return self.mdis
-
-    def save_mdis(self, path: str | Path) -> Path:
-        """Xuất cấu trúc vật lý MDIS ra file tri thức `.mdis`."""
-        return self.ensure_mdis().save_file(path)
-
-    def load_mdis(self, path: str | Path) -> None:
-        """Nạp cấu trúc vật lý MDIS từ file tri thức `.mdis`."""
-        self.mdis.load_file(path)
-        self._mdis_ready = True
-
-    def export_mdis_txt(self, path: str | Path) -> Path:
-        """Xuất cấu trúc vật lý MDIS ra file văn bản `.txt` dễ đọc."""
-        return self.ensure_mdis().export_text(path)
-
     def lookup_real_phrase_score(
         self, words: list[str], max_diff_k: int = MAX_SUPERSTRING_DIFF_K
     ) -> tuple[int, int, str]:
-        """Kiểm tra chuỗi `words` có khớp chính xác hoặc nằm trong chiều ngữ cảnh MDIS của KB không."""
+        """Kiểm tra chuỗi `words` có khớp chính xác hoặc là cụm con liên tiếp của một cụm trong KB không."""
         phrase = " ".join(words)
         exact_freq = self.dict_freq.get(phrase)
         if exact_freq is not None:
@@ -490,13 +585,155 @@ class GraphIndex:
                     self._mdis_phrase_score_cache[cache_key] = res
                 return res
 
-        res = self.ensure_mdis().lookup_phrase_score(words, self.phrases, max_diff_k)
+        res = (0, -1, "")
+        sets = [self.word_to_phrases.get(w) for w in words]
+        if all(sets):
+            valid_sets = sorted((s for s in sets if s), key=len)
+            common = valid_sets[0].intersection(*valid_sets[1:])
+            if common:
+                _, best_f, best_d, best_src = self.filter_contiguous_pids(common, words, max_diff_k)
+                res = (best_f, best_d, best_src)
         if len(self._mdis_phrase_score_cache) < 16384:
             self._mdis_phrase_score_cache[cache_key] = res
         return res
 
+    def _is_bound_word_pair(self, a: str, b: str) -> bool:
+        """Kiểm tra (a, b) có phải từ ghép ràng buộc đa số của ít nhất 1 trong 2 âm tiết hay không."""
+        df = self.dict_freq
+        fab = df.get(f"{a} {b}", 0)
+        if fab <= 0:
+            return False
+        fa = df.get(a, 0)
+        fb = df.get(b, 0)
+        return (fa > 0 and fab > fa - fab) or (fb > 0 and fab > fb - fab)
+
+    def _rebuild_bound_neighbor_maps(self) -> None:
+        """Tiền tính toán danh sách âm tiết ghép ràng buộc đa số bên trái/phải cho từng từ đơn (O(E))."""
+        bl: dict[str, list[str]] = defaultdict(list)
+        br: dict[str, list[str]] = defaultdict(list)
+        bp: set[tuple[str, str]] = set()
+        for u, nbrs in self.fwd_graph.items():
+            if u.startswith("<"):
+                continue
+            for v in nbrs:
+                if v.startswith("<"):
+                    continue
+                if self._is_bound_word_pair(u, v):
+                    br[u].append(v)
+                    bl[v].append(u)
+                    bp.add((u, v))
+        self._bound_left_nbrs = {k: tuple(vs) for k, vs in bl.items()}
+        self._bound_right_nbrs = {k: tuple(vs) for k, vs in br.items()}
+        self._bound_pairs = bp
+
+    def free_phrase_freq(self, phrase: str) -> int:
+        """
+        Tính tần suất đứng độc lập bảo toàn ranh giới hai đầu của cụm `phrase` trên KB:
+        chỉ trừ phần tần suất mà âm tiết đầu/cuối của `phrase` bị hút vào từ ghép ràng buộc đa số
+        với âm tiết liền kề bên ngoài cụm (`_is_bound_word_pair`). Thoát sớm O(1) nếu đầu/cuối không có cặp ràng buộc.
+        """
+        cached = self._free_phrase_cache.get(phrase)
+        if cached is not None:
+            return cached
+        raw = self.dict_freq.get(phrase, 0)
+        if raw <= 0:
+            return 0
+        sp_first = phrase.find(" ")
+        if sp_first == -1:
+            val = self.indep_freq.get(phrase, raw)
+            self._free_phrase_cache[phrase] = val
+            return val
+        w0 = phrase[:sp_first]
+        sp_last = phrase.rfind(" ")
+        w_last = phrase[sp_last + 1 :]
+        u_cands = self._bound_left_nbrs.get(w0)
+        v_cands = self._bound_right_nbrs.get(w_last)
+        if not u_cands and not v_cands:
+            self._free_phrase_cache[phrase] = raw
+            return raw
+
+        df = self.dict_freq
+        ws: tuple[str, ...] | None = None
+        base_pids: set[int] | None = None
+        w2p = self.word_to_phrases
+        phrases = self.phrases
+
+        def _max_ext_freq(nbr: str, is_left: bool) -> int:
+            nonlocal ws, base_pids
+            ext_str = f"{nbr} {phrase}" if is_left else f"{phrase} {nbr}"
+            direct_f = df.get(ext_str)
+            if direct_f is not None:
+                return direct_f
+            nbr_pids = w2p.get(nbr)
+            if not nbr_pids:
+                return 0
+            if base_pids is None:
+                ws = tuple(phrase.split())
+                sets = [w2p.get(w) for w in ws]
+                if not all(sets):
+                    base_pids = set()
+                else:
+                    valid_sets: list[set[int]] = [s for s in sets if s is not None]
+                    valid_sets.sort(key=len)
+                    base_pids = valid_sets[0].intersection(*valid_sets[1:])
+            if not base_pids or ws is None:
+                return 0
+            k = len(ws)
+            target = (nbr, *ws) if is_left else (*ws, nbr)
+            t_len = k + 1
+            t0 = target[0]
+            best = 0
+            cand_set = (nbr_pids & base_pids) if len(nbr_pids) < len(base_pids) else (base_pids & nbr_pids)
+            for pid in cand_set:
+                _, p_w, pf = phrases[pid]
+                if pf <= best or len(p_w) < t_len:
+                    continue
+                for st in range(len(p_w) - t_len + 1):
+                    if p_w[st] == t0 and p_w[st : st + t_len] == target:
+                        best = pf
+                        break
+            return best
+
+        sum_l = sum(_max_ext_freq(u, True) for u in u_cands) if u_cands else 0
+        sum_r = sum(_max_ext_freq(v, False) for v in v_cands) if v_cands else 0
+        val = min(max(0, raw - sum_l), max(0, raw - sum_r))
+        self._free_phrase_cache[phrase] = val
+        return val
+
+    def is_chopped_subphrase(
+        self,
+        sub_words: tuple[str, ...] | list[str],
+        src_words: tuple[str, ...] | list[str],
+        start: int,
+    ) -> bool:
+        """Kiểm tra cụm con `sub_words` trích tại `start` từ `src_words` có cắt ngang từ ghép ngoại biên mạnh hơn liên kết nội biên không."""
+        k = len(sub_words)
+        m = len(src_words)
+        if k < 2 or m <= k:
+            return False
+        bp = self._bound_pairs
+        if not bp:
+            return False
+        df = self.dict_freq
+        if start > 0:
+            u, w0 = src_words[start - 1], sub_words[0]
+            if (u, w0) in bp and df.get(f"{u} {w0}", 0) > df.get(f"{w0} {sub_words[1]}", 0):
+                return True
+        end = start + k
+        if end < m:
+            w_last, v = sub_words[-1], src_words[end]
+            if (w_last, v) in bp and df.get(f"{w_last} {v}", 0) > df.get(f"{sub_words[-2]} {w_last}", 0):
+                return True
+        return False
+
     def filter_contiguous_pids(
-        self, cand_pids: set[int], window: list[str], max_diff_k: int
+        self,
+        cand_pids: set[int],
+        window: list[str],
+        max_diff_k: int,
+        *,
+        check_left_bound: bool = False,
+        check_right_bound: bool = False,
     ) -> tuple[set[int], int, int, str]:
         """Lọc tập `cand_pids` giữ lại các cụm chứa `window` liên tiếp và trả về ứng viên tốt nhất."""
         target_len = len(window)
@@ -506,6 +743,9 @@ class GraphIndex:
         best_diff = max_diff_k + 1
         best_src = ""
         phrases = self.phrases
+        dict_freq = self.dict_freq
+        left_nbrs = self._bound_left_nbrs.get(window[0], ()) if (check_left_bound and window) else ()
+        right_nbrs = self._bound_right_nbrs.get(window[-1], ()) if (check_right_bound and window) else ()
 
         for pid in cand_pids:
             p_str, p_words, p_freq = phrases[pid]
@@ -514,12 +754,19 @@ class GraphIndex:
                 continue
             if padded_target in f" {p_str} ":
                 matched_pids.add(pid)
-                if diff <= max_diff_k and (
-                    diff < best_diff or (diff == best_diff and p_freq > best_freq)
-                ):
-                    best_diff = diff
-                    best_freq = p_freq
-                    best_src = p_str
+                if diff <= max_diff_k:
+                    eff_f = p_freq
+                    if diff == 0 and (left_nbrs or right_nbrs):
+                        bound_sub = 0
+                        for nb in left_nbrs:
+                            bound_sub += dict_freq.get(f"{nb} {p_str}", 0)
+                        for nb in right_nbrs:
+                            bound_sub += dict_freq.get(f"{p_str} {nb}", 0)
+                        eff_f = max(1, p_freq - bound_sub)
+                    if diff < best_diff or (diff == best_diff and eff_f > best_freq):
+                        best_diff = diff
+                        best_freq = eff_f
+                        best_src = p_str
 
         if best_freq > 0:
             return matched_pids, best_freq, best_diff, best_src
@@ -563,18 +810,19 @@ class GraphIndex:
                 phrase_to_pid[phrase] = pid
                 self.dict_freq[phrase] = new_freq
                 self.len_to_phrases[n_w].add(pid)
-                if self._mdis_ready:
-                    self.mdis.add_phrase(pid, words, new_freq)
                 added += 1
 
             ua_words: list[str] = []
             initials: list[str] = []
+            bound_max = self._word_bound_max
             for w in words:
                 is_new_word = w not in self.real_vocab
                 self.real_vocab.add(w)
                 self.word_to_phrases[w].add(pid)
                 if self.word_freq[w] < new_freq:
                     self.word_freq[w] = new_freq
+                if n_w >= 2 and bound_max[w] < new_freq:
+                    bound_max[w] = new_freq
                 ua = remove_accents(w)
                 ua_words.append(ua)
                 initials.append(ua[0] if ua else "")
@@ -606,7 +854,7 @@ class GraphIndex:
                     if cur_ua != pid:
                         self.ua_phrase_to_pids[ua_p] = (cur_ua, pid)
                         touched_ua_phrases.add(ua_p)
-                elif pid not in cur_ua:
+                elif existing_pid is None or pid not in cur_ua:
                     self.ua_phrase_to_pids[ua_p] = (*cur_ua, pid)
                     touched_ua_phrases.add(ua_p)
                 else:
@@ -621,28 +869,30 @@ class GraphIndex:
                         if cur_acr != pid:
                             self.acronym_to_pids[acr] = (cur_acr, pid)
                             touched_acronyms.add(acr)
-                    elif pid not in cur_acr:
+                    elif existing_pid is None or pid not in cur_acr:
                         self.acronym_to_pids[acr] = (*cur_acr, pid)
                         touched_acronyms.add(acr)
                     else:
                         touched_acronyms.add(acr)
 
+            seen_pks: set[str] = set()
             for i in range(n_w - 1):
                 u_w, v_w = words[i], words[i + 1]
                 u_nbrs = self.fwd_graph.setdefault(u_w, {})
-                old_w = u_nbrs.get(v_w, 0)
-                if old_w < new_freq:
-                    u_nbrs[v_w] = new_freq
-                    self.rev_graph.setdefault(v_w, {})[u_w] = new_freq
-                    self._record_class_edge(self.fwd_graph, u_w, v_w, new_freq - old_w)
-                    touched_fwd.add(u_w)
+                new_edge_w = u_nbrs.get(v_w, 0) + delta
+                u_nbrs[v_w] = new_edge_w
+                self.rev_graph.setdefault(v_w, {})[u_w] = new_edge_w
+                self._record_class_edge(self.fwd_graph, u_w, v_w, delta)
+                touched_fwd.add(u_w)
                 if initials[i] and initials[i + 1]:
                     pk = initials[i] + initials[i + 1]
-                    arr = self.initial_pair_to_pids.get(pk)
-                    if arr is None:
-                        self.initial_pair_to_pids[pk] = array("I", (pid,))
-                    elif pid not in arr:
-                        arr.append(pid)
+                    if pk not in seen_pks:
+                        seen_pks.add(pk)
+                        arr = self.initial_pair_to_pids.get(pk)
+                        if arr is None:
+                            self.initial_pair_to_pids[pk] = array("I", (pid,))
+                        elif existing_pid is None or pid not in arr:
+                            arr.append(pid)
 
         # Chỉ tính lại xác suất Markov cho các đỉnh có cạnh thay đổi
         for u in touched_fwd:
@@ -664,13 +914,24 @@ class GraphIndex:
             if isinstance(v, tuple) and len(v) > 1:
                 self.acronym_to_pids[k] = tuple(sorted(v, key=lambda p: -phrases_ref[p][2]))
 
+        dict_freq = self.dict_freq
+        bound_max = self._word_bound_max
+        indep_freq = self.indep_freq
+        for raw_phrase in phrase_counts:
+            p_clean = raw_phrase.strip().lower()
+            if p_clean:
+                for w in p_clean.split():
+                    raw_f = dict_freq.get(w, 0)
+                    indep_freq[w] = max(1, raw_f - bound_max.get(w, 0)) if raw_f > 0 else 1
+
         for key in touched_um_keys:
             ua_key = remove_accents(key)
             cands = self.unaccented_map[key]
             cands.sort(
                 key=lambda w: (
                     0 if remove_accents(w) == ua_key else 1,
-                    -self.dict_freq.get(w, 0),
+                    -indep_freq.get(w, 1),
+                    -dict_freq.get(w, 0),
                     w,
                 )
             )
@@ -682,19 +943,26 @@ class GraphIndex:
         self.len_range_cache.clear()
         self._mdis_phrase_score_cache.clear()
         self._kb_3gram_cache.clear()
+        self._out_weight_cache.clear()
+        self._free_phrase_cache.clear()
+        if touched_fwd:
+            self._rebuild_bound_neighbor_maps()
         return {"added": added, "updated": updated}
 
     def pids_to_exact_matches(
-        self, pids: list[int], top_k: int, compute_conf: bool = True
+        self, pids: list[int] | tuple[int, ...], top_k: int, compute_conf: bool = True
     ) -> list[QueryMatch]:
         out: list[QueryMatch] = []
         phrases = self.phrases
         fwd_prob = self.fwd_prob
-        for pid in pids[:top_k]:
+        scan_limit = min(len(pids), max(top_k, MAX_CANDIDATES_PER_KEY))
+        need_free = scan_limit > 1
+        for pid in pids[:scan_limit]:
             p_str, p_words, p_freq = phrases[pid]
             m_prob = 1.0
             for i in range(len(p_words) - 1):
                 m_prob *= fwd_prob.get(p_words[i], {}).get(p_words[i + 1], 1e-6)
+            free_f = self.free_phrase_freq(p_str) if need_free else p_freq
             m = QueryMatch(
                 phrase=p_str,
                 freq=p_freq,
@@ -703,8 +971,11 @@ class GraphIndex:
                 source_phrase=p_str,
                 missing_words=[],
                 markov_prob=m_prob,
+                free_freq=free_f,
             )
             if compute_conf:
                 m.confidence = compute_confidence(m)
             out.append(m)
-        return out
+        if need_free:
+            out.sort(key=rank_key)
+        return out[:top_k]

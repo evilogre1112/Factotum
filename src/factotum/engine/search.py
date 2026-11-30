@@ -56,6 +56,7 @@ def search_variant(
 
     trimmed_cols = [col[:MAX_CANDIDATES_PER_KEY] for col in columns]
     dict_freq = index.dict_freq
+    indep_freq = index.indep_freq
     fwd_prob = index.fwd_prob
     fwd_prob_top = index.fwd_prob_top
     max_per_state = 2
@@ -64,7 +65,8 @@ def search_variant(
     log_1e5 = log_fn(1e-5)
     log_1e6 = log_fn(1e-6)
     beam: list[tuple[list[str], float, int, list[str]]] = [
-        ([w], log_fn(max(dict_freq.get(w, 1), 1) / 100000.0), 0, []) for w in trimmed_cols[0]
+        ([w], log_fn(max(indep_freq.get(w, 0) or dict_freq.get(w, 1), 1) / 100000.0), 0, [])
+        for w in trimmed_cols[0]
     ]
 
     ua_map = index.unaccented_map
@@ -92,16 +94,30 @@ def search_variant(
         per_state_zero: dict[str, list[tuple[list[str], float, int, list[str]]]] = {}
         with_miss_next: list[tuple[list[str], float, int, list[str]]] = []
 
+        check_acr_3g = in_acronym_span and col_idx == len(columns) - 1
+        acr_3g_cache: dict[tuple[str, ...], int] = {}
+
+        def _state_rank(it: tuple[list[str], float, int, list[str]]) -> tuple[int, float]:
+            if not check_acr_3g:
+                return (0, it[1])
+            pw = it[0]
+            key_pw = tuple(pw)
+            g = acr_3g_cache.get(key_pw)
+            if g is None:
+                g = 1 if any(index.has_mdis_3gram(pw[j], pw[j + 1], pw[j + 2]) for j in range(len(pw) - 2)) else 0
+                acr_3g_cache[key_pw] = g
+            return (g, it[1])
+
         def _push_zero(nxt_w: str, item: tuple[list[str], float, int, list[str]]) -> None:
             bucket = per_state_zero.get(nxt_w)
             if bucket is None:
                 per_state_zero[nxt_w] = [item]
             elif len(bucket) < max_per_state:
                 bucket.append(item)
-                bucket.sort(key=lambda x: -x[1])
-            elif item[1] > bucket[-1][1]:
+                bucket.sort(key=_state_rank, reverse=True)
+            elif _state_rank(item) > _state_rank(bucket[-1]):
                 bucket[-1] = item
-                bucket.sort(key=lambda x: -x[1])
+                bucket.sort(key=_state_rank, reverse=True)
 
         best_prev_zero: tuple[list[str], float, int, list[str]] | None = None
 
@@ -113,7 +129,17 @@ def search_variant(
             prob_neighbors = fwd_prob.get(last_w, {})
 
             found_direct = False
-            if len(full_col) < len(prob_neighbors):
+            if len(full_col) == 1 and full_col[0].startswith("<"):
+                cls_tok = full_col[0]
+                p_edge = index.edge_prob(last_w, cls_tok)
+                if p_edge is not None:
+                    found_direct = True
+                    cand_item = (path_words + [cls_tok], curr_prob + log_fn(p_edge), miss_cnt, miss_words)
+                    if miss_cnt == 0:
+                        _push_zero(cls_tok, cand_item)
+                    else:
+                        with_miss_next.append(cand_item)
+            elif len(full_col) < len(prob_neighbors):
                 for nxt in full_col:
                     p_edge = prob_neighbors.get(nxt)
                     if p_edge is not None:
@@ -135,7 +161,9 @@ def search_variant(
 
             if not found_direct:
                 for nxt in target_list[:4]:
-                    backoff_log_p = log_1e5 + log_fn(max(dict_freq.get(nxt, 1), 1) / 100000.0)
+                    backoff_log_p = log_1e5 + log_fn(
+                        max(indep_freq.get(nxt, 0) or dict_freq.get(nxt, 1), 1) / 100000.0
+                    )
                     cand_item = (path_words + [nxt], curr_prob + backoff_log_p, miss_cnt, miss_words)
                     if miss_cnt == 0:
                         _push_zero(nxt, cand_item)
@@ -175,7 +203,9 @@ def search_variant(
         if best_prev_zero is not None:
             bp_words, bp_prob, _, bp_miss = best_prev_zero
             for nxt in target_list[:6]:
-                backoff_log_p = log_1e5 + log_fn(max(dict_freq.get(nxt, 1), 1) / 100000.0)
+                backoff_log_p = log_1e5 + log_fn(
+                    max(indep_freq.get(nxt, 0) or dict_freq.get(nxt, 1), 1) / 100000.0
+                )
                 _push_zero(nxt, (bp_words + [nxt], bp_prob + backoff_log_p, 0, bp_miss))
 
         zero_flat = [item for bucket in per_state_zero.values() for item in bucket]
@@ -320,12 +350,16 @@ def search_variant(
                 ):
                     continue
                 # Nếu X_0 và Y_0 đều là cụm KB độc lập quanh biên gap_i, phép bung không được phá hủy X_0 hay Y_0
+                # và từ chèn mw phải nối tiếp hợp lệ theo 3-gram MDIS với đuôi cụm trái / đầu cụm phải (tránh cướp từ cuối cụm).
                 if top_zero and gap_i < len(top_zero):
                     l_ind, r_ind = _has_independent_boundary_phrases(top_zero, gap_i)
-                    if l_ind and r_ind and (
-                        path_words[:gap_i] != top_zero[:gap_i] or path_words[gap_i + 1 :] != top_zero[gap_i:]
-                    ):
-                        continue
+                    if l_ind and r_ind:
+                        if path_words[:gap_i] != top_zero[:gap_i] or path_words[gap_i + 1 :] != top_zero[gap_i:]:
+                            continue
+                        if gap_i >= 2 and not index.has_mdis_3gram(path_words[gap_i - 2], path_words[gap_i - 1], mw):
+                            continue
+                        if gap_i + 2 < n_pw and not index.has_mdis_3gram(mw, path_words[gap_i + 1], path_words[gap_i + 2]):
+                            continue
                 bridge_freq, bridge_span = index.score_kb_bridge(
                     path_words, gap_i, max_diff_k=max_diff_k
                 )
