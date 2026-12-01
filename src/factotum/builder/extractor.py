@@ -16,7 +16,6 @@ import time
 _CLAUSE_SPLIT_RE = re.compile(
     r'(?:(?<!\d)[.,:]|[.,:](?!\d)|[!;?…()\[\]{}"“”«»|\n\r\t]+)'
 )
-_SENTENCE_SPLIT_RE = _CLAUSE_SPLIT_RE
 
 SRC_DIR = Path(__file__).resolve().parent.parent.parent
 if str(SRC_DIR) not in sys.path:

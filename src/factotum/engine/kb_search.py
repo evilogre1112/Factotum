@@ -8,12 +8,9 @@ from factotum.core.extension import (
 )
 from factotum.engine.graph_index import GraphIndex
 from factotum.engine.models import (
-    MAX_CANDIDATES_PER_KEY,
-    MAX_MISSING_GAP,
     MAX_QUERY_VARIANTS,
     MAX_SPLITS_PER_TOKEN,
     MAX_SUPERSTRING_DIFF_K,
-    MAX_SYLLABLE_LEN,
     QueryMatch,
     rank_key,
 )

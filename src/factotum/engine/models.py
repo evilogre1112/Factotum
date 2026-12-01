@@ -11,7 +11,6 @@ UNACCENTED_MAP_PATH = DEFAULT_PATHS.unaccented_map_path
 CACHE_PATH = DEFAULT_PATHS.cache_path
 CACHE_VERSION = 6
 
-MAX_SYLLABLE_LEN = 7          # Độ dài tối đa của 1 âm tiết tiếng Việt không dấu
 MAX_SPLITS_PER_TOKEN = 8      # Số cách tách tối đa cho 1 token dính liền (vd: "btup")
 MAX_QUERY_VARIANTS = 16       # Số tổ hợp biến thể tối đa cho cả câu truy vấn
 MAX_CANDIDATES_PER_KEY = 60   # Số từ ứng viên có dấu tối đa cho mỗi khóa (vd: "b")

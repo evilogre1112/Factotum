@@ -6,7 +6,6 @@ from factotum.core.extension import (
 )
 from factotum.engine.graph_index import GraphIndex
 from factotum.engine.models import (
-    MAX_CONTEXT_WINDOW,
     MAX_CTX_CANDIDATES,
     MAX_SUPERSTRING_DIFF_K,
     EditSpan,

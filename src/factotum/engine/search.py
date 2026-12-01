@@ -2,7 +2,6 @@ import math
 
 from factotum.core.extension import (
     is_class_token,
-    is_valid_vietnamese_syllable,
     remove_accents,
 )
 from factotum.engine.graph_index import GraphIndex
@@ -18,7 +17,6 @@ from factotum.engine.models import (
     MAX_MISSING_GAP,
     MAX_SUPERSTRING_DIFF_K,
     QueryMatch,
-    rank_key,
 )
 
 

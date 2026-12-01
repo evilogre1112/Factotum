@@ -2,7 +2,6 @@ from array import array
 from collections import defaultdict
 import math
 from pathlib import Path
-import sys
 import unicodedata
 
 _MAX_COL_PID_CACHE = 2048
@@ -15,7 +14,6 @@ from factotum.core.extension import (
     remove_accents,
 )
 from factotum.engine import graph_io
-from factotum.engine.graph_io import FTM_MAGIC
 from factotum.engine.models import (
     DATA_PATH,
     KB_PATH,
