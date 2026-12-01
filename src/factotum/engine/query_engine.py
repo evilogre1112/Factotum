@@ -30,51 +30,64 @@ from factotum.engine.models import (
     rank_key,
 )
 
-# Tách ranh giới mệnh đề khi truy vấn theo dấu câu {, . ; : ? ! … \n};
-# bảo vệ dấu chấm giữa hai ký tự từ/số (vd: 0.4, 01.11.2024, c.9, chinhphu.vn)
-# và dấu phẩy/hai chấm giữa hai chữ số (vd: 0,5, 1,000, 08:30).
-_QUERY_CLAUSE_SPLIT_RE = re.compile(
-    r"((?:(?<!\w)\.|(?:\.(?!\w))|(?<!\d)[,:]|[,:](?!\d)|[;?!…\n\r])+)"
+# Tách ranh giới mệnh đề khi truy vấn theo dấu câu, ngoặc, nháy và ký hiệu ngăn cách:
+# {, . .. ... ; : ? ! … ( ) [ ] { } " “ ” « » ' ‘ ’ – — | \n}
+# Bảo vệ dấu chấm giữa hai ký tự từ/số (vd: 0.4, 01.11.2024, c.9, chinhphu.vn),
+# dấu phẩy/hai chấm giữa hai chữ số (vd: 0,5, 1,000, 08:30),
+# dấu nháy đơn trong từ (vd: don't) và gạch nối trong mã số (vd: 168/2024/NĐ-CP).
+_QUERY_SEP_ATOM = (
+    r"(?:(?<!\w)\.|(?:\.(?!\w))|(?<!\d)[,:]|[,:](?!\d)|(?<!\w)'|'(?!\w)|(?<=\s)-(?=\s)|[;?!…()\[\]{}\"“”«»‘’–—|\n\r])"
 )
+_QUERY_CLAUSE_SPLIT_RE = re.compile(rf"([ \t]*{_QUERY_SEP_ATOM}(?:[ \t]*{_QUERY_SEP_ATOM})*[ \t]*)")
+_BARE_END_PUNCT_RE = re.compile(r"^[,.;:?!…]+$")
 
 
-def _normalize_clause_sep(raw_sep: str) -> str:
-    """Chuẩn hóa cụm dấu câu ngăn cách mệnh đề (giữ nguyên dấu câu và dấu xuống dòng nếu có)."""
+def _normalize_clause_sep(raw_sep: str, *, is_leading: bool = False, is_trailing: bool = False) -> str:
+    """Chuẩn hóa cụm dấu câu/ngoặc/nháy ngăn cách mệnh đề (giữ nguyên dấu và khoảng trắng tự nhiên)."""
     if not raw_sep:
         return ""
-    if "\n" in raw_sep or "\r" in raw_sep:
-        prefix = re.sub(r"[\r\n\s]+", "", raw_sep)
-        return f"{prefix}\n" if prefix else "\n"
-    return raw_sep.strip()
+    sep = raw_sep.replace("\r\n", "\n").replace("\r", "\n")
+    if "\n" in sep:
+        lines = [re.sub(r"[ \t]+", " ", part).strip() for part in sep.split("\n")]
+        sep = "\n".join(lines)
+        if is_leading:
+            sep = sep.lstrip("\n")
+        return sep
+    sep = re.sub(r"[ \t]+", " ", sep)
+    if is_leading:
+        return sep.lstrip()
+    if is_trailing:
+        return sep.rstrip()
+    if _BARE_END_PUNCT_RE.match(sep):
+        return f"{sep} "
+    return sep
 
 
-_LEADING_BULLET_PAREN_RE = re.compile(r"^\s*([a-zA-ZđĐ0-9])\)\s+(.+)$", re.DOTALL)
-
-
-def _split_query_clauses(raw_query: str) -> list[tuple[list[str], str, str]]:
-    """Tách chuỗi truy vấn thành danh sách (orig_tokens, raw_clause_text, trailing_sep) theo dấu câu."""
+def _split_query_clauses(raw_query: str) -> tuple[str, list[tuple[list[str], str, str]]]:
+    """Tách chuỗi truy vấn thành (leading_sep, [(orig_tokens, raw_clause_text, trailing_sep), ...])."""
     parts = _QUERY_CLAUSE_SPLIT_RE.split(raw_query)
+    leading_sep = ""
     clauses: list[list] = []
     for idx in range(0, len(parts), 2):
         seg = parts[idx]
         raw_sep = parts[idx + 1] if idx + 1 < len(parts) else ""
-        norm_sep = _normalize_clause_sep(raw_sep)
-        m_bul = _LEADING_BULLET_PAREN_RE.match(seg)
-        if m_bul:
-            b_tok = clean_word(m_bul.group(1))
-            if b_tok:
-                clauses.append([[b_tok], m_bul.group(1), ")"])
-            seg = m_bul.group(2)
         tokens = [cleaned for t in seg.split() if (cleaned := clean_word(t))]
         if tokens:
-            clauses.append([tokens, seg.strip(), norm_sep])
-        elif norm_sep and clauses:
-            prev_sep = clauses[-1][2]
-            if "\n" in norm_sep and "\n" not in prev_sep:
-                clauses[-1][2] = f"{prev_sep}{norm_sep}"
-            elif not prev_sep:
-                clauses[-1][2] = norm_sep
-    return [(c[0], c[1], c[2]) for c in clauses]
+            clauses.append([tokens, seg.strip(), raw_sep])
+        elif raw_sep:
+            if clauses:
+                clauses[-1][2] = f"{clauses[-1][2]}{raw_sep}"
+            else:
+                leading_sep = f"{leading_sep}{raw_sep}"
+    if not clauses:
+        return "", []
+    norm_leading = _normalize_clause_sep(leading_sep, is_leading=True)
+    last_idx = len(clauses) - 1
+    normalized: list[tuple[list[str], str, str]] = []
+    for i, (toks, raw_text, raw_sep) in enumerate(clauses):
+        norm_sep = _normalize_clause_sep(raw_sep, is_trailing=(i == last_idx))
+        normalized.append((toks, raw_text, norm_sep))
+    return norm_leading, normalized
 from factotum.engine.reviewer import review_matches
 from factotum.engine.search import (
     direct_kb_search,
@@ -686,8 +699,8 @@ class GraphQueryEngine(GraphIndex):
         allow_missing: bool = True,
         max_diff_k: int = MAX_SUPERSTRING_DIFF_K,
     ) -> list[QueryMatch]:
-        """Truy vấn khôi phục dấu, viết tắt, thiếu từ và sửa lỗi chính tả, bám sát ranh giới dấu câu (, . ; : ? !)."""
-        clauses = _split_query_clauses(raw_query)
+        """Truy vấn khôi phục dấu, viết tắt, thiếu từ và sửa lỗi chính tả, bám sát ranh giới dấu câu/ngoặc/nháy."""
+        leading_sep, clauses = _split_query_clauses(raw_query)
         if not clauses:
             return []
 
@@ -696,23 +709,22 @@ class GraphQueryEngine(GraphIndex):
             matches = self._query_direct(
                 orig_tokens, raw_clause, top_k=top_k, allow_missing=allow_missing, max_diff_k=max_diff_k
             )
-            clean_trail = trailing_sep.strip()
-            if clean_trail:
+            if leading_sep or trailing_sep:
                 for m in matches:
-                    m.phrase = f"{m.phrase}{clean_trail}"
+                    m.phrase = f"{leading_sep}{m.phrase}{trailing_sep}"
             return matches
 
         chosen: list[tuple[QueryMatch, str]] = []
         last_idx = len(clauses) - 1
         for idx, (c_tokens, c_raw, c_sep) in enumerate(clauses):
-            is_last = idx == last_idx
-            # Bảo vệ ký hiệu liệt kê đơn lẻ đứng trước dấu chấm/hai chấm/ngoặc đơn (vd: "a.", "b)", "1)")
+            c_sep_stripped = c_sep.lstrip()
+            # Bảo vệ ký hiệu liệt kê đơn lẻ đứng trước dấu chấm/hai chấm/ngoặc đóng (vd: "a.", "b)", "(a)", "[1]")
             if (
                 len(c_tokens) == 1
                 and len(c_tokens[0]) == 1
-                and (c_tokens[0].isalpha() or c_sep.startswith(")"))
-                and c_sep
-                and c_sep[0] in (".", ":", ")")
+                and c_sep_stripped
+                and c_sep_stripped[0] in (".", ":", ")", "]")
+                and (c_tokens[0].isalpha() or c_sep_stripped[0] in (")", "]"))
             ):
                 best = QueryMatch(
                     phrase=c_tokens[0],
@@ -733,7 +745,7 @@ class GraphQueryEngine(GraphIndex):
                     top_k=1,
                     allow_missing=allow_missing,
                     max_diff_k=max_diff_k,
-                    check_dangling=not c_sep.startswith(":"),
+                    check_dangling=not c_sep_stripped.startswith((":", "(", "[", "{", '"', "“", "«", "‘")),
                 )
                 if c_matches:
                     best = c_matches[0]
@@ -755,7 +767,7 @@ class GraphQueryEngine(GraphIndex):
         # Hậu kiểm biên dấu phẩy cho từ ghép đẳng lập bị tách bởi dấu phẩy (vd: "kết nối cung, cầu lao động")
         for idx in range(last_idx):
             m_cur, c_sep = chosen[idx]
-            if c_sep != ",":
+            if c_sep.strip() != ",":
                 continue
             c_tokens = clauses[idx][0]
             w_cur = m_cur.phrase.split()
@@ -782,7 +794,7 @@ class GraphQueryEngine(GraphIndex):
                 w_cur[-1] = best_coord
                 m_cur.phrase = " ".join(w_cur)
 
-        parts: list[str] = []
+        parts: list[str] = [leading_sep] if leading_sep else []
         combined_edits: list[EditSpan] = []
         all_missing_words: list[str] = []
         total_missing = 0
@@ -794,14 +806,7 @@ class GraphQueryEngine(GraphIndex):
             is_last = idx == last_idx
             parts.append(m.phrase)
             if c_sep:
-                if is_last:
-                    clean_trail = c_sep.strip()
-                    if clean_trail:
-                        parts.append(clean_trail)
-                elif "\n" in c_sep:
-                    parts.append(c_sep)
-                else:
-                    parts.append(f"{c_sep} ")
+                parts.append(c_sep)
             elif not is_last:
                 parts.append(" ")
 

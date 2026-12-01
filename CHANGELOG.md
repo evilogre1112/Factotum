@@ -2,6 +2,21 @@
 
 Định dạng theo [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/), đánh số phiên bản theo [SemVer](https://semver.org/lang/vi/).
 
+## [1.2.1] - 2026-12-02
+
+Mở rộng bảo toàn ranh giới dấu ngoặc, dấu nháy và ký hiệu ngăn cách khi truy vấn mà vẫn giữ nguyên 100% độ chính xác đỉnh của v1.2.0.
+
+### Cải tiến chính
+
+- **Bảo toàn đầy đủ dấu ngoặc, dấu nháy và dấu ba chấm khi khôi phục:** Hỗ trợ tách mệnh đề và giữ nguyên vị trí tự nhiên của `""`, `“”`, `''`, `‘’`, `()`, `[]`, `{}`, `«»`, `..`, `...`, `–`, `—`, `|` và gạch ngang có khoảng trắng (` - `), kể cả các cặp lồng nhau như `("...")` và ký hiệu liệt kê `(a)`, `[1]`.
+- **Không làm vỡ ký hiệu đặc biệt:** Tiếp tục bảo vệ số thập phân (`0.4`, `0,5`), ngày tháng (`01.11.2024`), giờ (`08:30`), tên miền (`chinhphu.vn`), mã văn bản có gạch nối (`168/2024/NĐ-CP`) và dấu nháy đơn trong từ (`don't`).
+
+### Kết quả Benchmark (20.064 câu — giữ nguyên đỉnh v1.2.0)
+
+- **Held-out 10.000 câu:** **`95,7%` KW-Rec / `90,5%` All-KW / `96,1%` Ctx-F1**.
+- **64 ca thực tế (`context_cases.json`):** **`99,2%` KW-Rec / `98,4%` All-KW / `100,0%` Ctx-F1** (`63/64` câu đạt 100%).
+- **Stress Test 10.000 câu:** **`99,8%` KW-Rec / `99,4%` All-KW / `99,8%` Ctx-F1**.
+
 ## [1.2.0] - 2026-11-30
 
 Nâng cao độ chính xác khôi phục câu dài không dấu, xử lý tốt hơn văn bản nhiều mệnh đề có dấu câu và rút ngắn thời gian nạp mô hình hơn 3×.

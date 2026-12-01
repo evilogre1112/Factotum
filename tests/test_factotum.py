@@ -347,6 +347,24 @@ class TestFactotum(unittest.TestCase):
         out_bullet = model.restore("b. bo sung khoan 3 dieu 15.")
         self.assertEqual(out_bullet, "b. bổ sung khoản 3 điều 15.")
 
+        # Dấu ngoặc kép, ngoặc đơn, ngoặc vuông, dấu ba chấm, gạch ngang và kết hợp lồng nhau
+        self.assertEqual(
+            model.restore('"sua doi, bo sung" (khoan 3 dieu 15)...'),
+            '"sửa đổi, bổ sung" (khoản 3 điều 15)...',
+        )
+        self.assertEqual(
+            model.restore('“truong hop vi pham” [quy dinh tai diem b khoan 1] - bi xu phat hanh chinh..'),
+            '“trường hợp vi phạm” [quy định tại điểm b khoản 1] - bị xử phạt hành chính..',
+        )
+        self.assertEqual(
+            model.restore('("khoan 3 dieu 15")'),
+            '("khoản 3 điều 15")',
+        )
+        self.assertEqual(
+            model.restore("(a) bo sung khoan 3 dieu 15 (muc phat 0.4 mg)"),
+            "(a) bổ sung khoản 3 điều 15 (mức phạt 0.4 mg)",
+        )
+
     def test_missing_word_guard_preserves_intact_compounds(self) -> None:
         """Không chèn từ thiếu phá vỡ từ ghép đã hoàn chỉnh ở hai bên (vd: bảo vệ -> bảo vệ sinh, nội quy -> nội quy định)."""
         docs = [
